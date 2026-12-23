@@ -1,0 +1,15 @@
+[Desktop Entry]
+Type=Application
+Name=Spool
+Name[de]=Spool
+Name[da]=Spool
+Name[ar]=Spool
+Comment=Set up and manage USB and CUPS printers
+Comment[de]=USB- und CUPS-Drucker einrichten und verwalten
+Comment[da]=Opsæt og administrer USB- og CUPS-printere
+Comment[ar]=إعداد وإدارة طابعات USB وCUPS
+Exec=spool %f
+Icon=spool
+Terminal=false
+Categories=Settings;HardwareSettings;Printing;Utility;
+StartupWMClass=spool
