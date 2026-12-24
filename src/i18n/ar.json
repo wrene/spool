@@ -51,6 +51,7 @@
   "Enter a printer URI (for example usb:// or ipp://).": "أدخل عنوان URI للطابعة (مثل usb:// أو ipp://).",
   "Filter drivers": "تصفية التعريفات",
   "Finished scanning for printers.": "انتهى البحث عن الطابعات.",
+  "Loading drivers…": "جارٍ تحميل التعريفات…",
   "Manufacturer": "الشركة المصنعة",
   "No active print jobs": "لا توجد مهام طباعة نشطة",
   "No matching drivers": "لا توجد تعريفات مطابقة",

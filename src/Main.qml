@@ -84,7 +84,7 @@ ApplicationWindow {
             backend.setDriverHint("")
         }
         defaultCheck.checked = true
-        driverList.currentIndex = backend.drivers.length > 0 ? 0 : -1
+        addDialog.syncDriverSelection()
         addDialog.open()
     }
 
@@ -104,8 +104,7 @@ ApplicationWindow {
                 addDialog.close()
         }
         function onDriversChanged() {
-            if (backend.drivers.length > 0 && (driverList.currentIndex < 0 || driverList.currentIndex >= backend.drivers.length))
-                driverList.currentIndex = 0
+            addDialog.syncDriverSelection()
         }
     }
 
@@ -793,6 +792,39 @@ ApplicationWindow {
         focus: true
         title: qsTr("Add printer")
         Material.roundedScale: theme.radius
+        property string chosenDriverPpd: ""
+        property string chosenDriverLabel: ""
+
+        function selectDriverAt(index) {
+            if (index < 0 || index >= backend.drivers.length) {
+                driverList.currentIndex = -1
+                chosenDriverPpd = ""
+                chosenDriverLabel = ""
+                return
+            }
+            driverList.currentIndex = index
+            chosenDriverPpd = backend.drivers[index].ppd
+            chosenDriverLabel = backend.drivers[index].description
+            driverList.positionViewAtIndex(index, ListView.Contain)
+        }
+
+        function syncDriverSelection() {
+            if (backend.drivers.length === 0) {
+                selectDriverAt(-1)
+                return
+            }
+            if (chosenDriverPpd !== "") {
+                for (let i = 0; i < backend.drivers.length; ++i) {
+                    if (backend.drivers[i].ppd === chosenDriverPpd) {
+                        driverList.currentIndex = i
+                        chosenDriverLabel = backend.drivers[i].description
+                        return
+                    }
+                }
+            }
+            selectDriverAt(0)
+        }
+
         background: Rectangle {
             color: theme.background
             border.color: theme.colors.selection
@@ -845,8 +877,7 @@ ApplicationWindow {
                             uriField.cursorPosition = 0
                             descField.text = modelData.displayName
                             backend.setDriverHint(modelData.manufacturer + " " + modelData.product + " " + modelData.displayName)
-                            if (backend.drivers.length > 0)
-                                driverList.currentIndex = 0
+                            addDialog.selectDriverAt(0)
                         }
                     }
                 }
@@ -888,6 +919,14 @@ ApplicationWindow {
                     Layout.fillWidth: true
                     placeholderText: qsTr("Filter drivers")
                     onTextChanged: backend.setDriverFilter(text)
+                    Keys.onDownPressed: {
+                        if (backend.drivers.length > 0)
+                            addDialog.selectDriverAt(Math.min(driverList.currentIndex + 1, backend.drivers.length - 1))
+                    }
+                    Keys.onUpPressed: {
+                        if (backend.drivers.length > 0)
+                            addDialog.selectDriverAt(Math.max(driverList.currentIndex - 1, 0))
+                    }
                 }
 
                 Button {
@@ -931,7 +970,7 @@ ApplicationWindow {
 
             Rectangle {
                 Layout.fillWidth: true
-                Layout.preferredHeight: 120
+                Layout.preferredHeight: 140
                 visible: backend.pickedPpdPath === ""
                 radius: Math.min(4, theme.radius)
                 color: win.surfaceTint
@@ -945,27 +984,59 @@ ApplicationWindow {
                     clip: true
                     spacing: 2
                     model: backend.drivers
+                    ScrollBar.vertical: ScrollBar {
+                        policy: ScrollBar.AsNeeded
+                    }
 
                     delegate: Rectangle {
+                        id: driverRow
                         required property int index
                         required property var modelData
+                        readonly property bool isChosen: modelData.ppd === addDialog.chosenDriverPpd
                         width: ListView.view.width
                         height: 34
                         radius: Math.min(4, theme.radius)
-                        color: ListView.isCurrentItem ? theme.colors.selection : "transparent"
+                        color: isChosen
+                               ? theme.colors.selection
+                               : (driverMouse.containsMouse ? Qt.rgba(theme.foreground.r, theme.foreground.g, theme.foreground.b, 0.08) : "transparent")
 
-                        Label {
+                        Rectangle {
+                            visible: driverRow.isChosen
+                            anchors.left: parent.left
+                            anchors.top: parent.top
+                            anchors.bottom: parent.bottom
+                            width: 3
+                            color: theme.accent
+                        }
+
+                        RowLayout {
                             anchors.fill: parent
                             anchors.leftMargin: 10
                             anchors.rightMargin: 10
-                            verticalAlignment: Text.AlignVCenter
-                            text: modelData.description
-                            elide: Text.ElideRight
+                            spacing: 8
+
+                            Label {
+                                Layout.fillWidth: true
+                                text: modelData.description
+                                font.bold: driverRow.isChosen
+                                elide: Text.ElideRight
+                            }
+
+                            Label {
+                                visible: driverRow.isChosen
+                                text: "\u2713"
+                                color: theme.accent
+                                font.bold: true
+                            }
                         }
 
                         MouseArea {
+                            id: driverMouse
                             anchors.fill: parent
-                            onClicked: driverList.currentIndex = index
+                            hoverEnabled: true
+                            preventStealing: true
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: addDialog.selectDriverAt(index)
                         }
                     }
                 }
@@ -973,7 +1044,7 @@ ApplicationWindow {
                 Label {
                     anchors.centerIn: parent
                     visible: backend.drivers.length === 0
-                    text: qsTr("No matching drivers")
+                    text: backend.loadingDrivers ? qsTr("Loading drivers…") : qsTr("No matching drivers")
                     opacity: 0.65
                 }
             }
@@ -1004,13 +1075,11 @@ ApplicationWindow {
                     enabled: !backend.busy
                              && nameField.text.trim() !== ""
                              && uriField.text.trim() !== ""
-                             && (backend.pickedPpdPath !== "" || (driverList.currentIndex >= 0 && driverList.currentIndex < backend.drivers.length))
+                             && (backend.pickedPpdPath !== "" || addDialog.chosenDriverPpd !== "")
                     Material.roundedScale: theme.radius
                     focusPolicy: Qt.NoFocus
                     onClicked: {
-                        const ppd = backend.pickedPpdPath === "" && driverList.currentIndex >= 0
-                                    ? backend.drivers[driverList.currentIndex].ppd
-                                    : ""
+                        const ppd = backend.pickedPpdPath === "" ? addDialog.chosenDriverPpd : ""
                         backend.addPrinter(nameField.text, uriField.text, ppd, backend.pickedPpdPath, descField.text, defaultCheck.checked)
                     }
                     contentItem: Label {

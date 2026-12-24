@@ -631,11 +631,18 @@ private slots:
         QTest::keyClick(window, Qt::Key_Space);
         QTRY_VERIFY(addDialog->property("opened").toBool());
 
+        // Filter drivers to PostScript and verify the matching driver becomes chosen.
+        auto *filterField = addDialog->findChild<QQuickItem *>("driverFilterField");
+        QVERIFY(filterField);
+        filterField->setProperty("text", QString("PostScript"));
+        QTRY_COMPARE(addDialog->property("chosenDriverPpd").toString(), QString("drv:///sample.drv/generic.ppd"));
+
         // Click "Add printer" inside the dialog.
         auto *confirmAdd = addDialog->findChild<QQuickItem *>("confirmAddButton");
         QVERIFY(confirmAdd);
         QMetaObject::invokeMethod(confirmAdd, "clicked");
         QTRY_VERIFY(!addDialog->property("visible").toBool());
+        QCOMPARE(service.lastAddedPpd, QString("drv:///sample.drv/generic.ppd"));
 
         // Now the configured printer detail is shown; pressing Space sends a test page.
         auto *detailTitle = item(window->contentItem(), "detailTitle");

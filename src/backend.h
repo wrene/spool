@@ -24,6 +24,7 @@ class Backend : public QObject {
     Q_PROPERTY(QString statusMessage READ statusMessage NOTIFY statusChanged)
     Q_PROPERTY(bool statusIsError READ statusIsError NOTIFY statusChanged)
     Q_PROPERTY(QVariantList drivers READ drivers NOTIFY driversChanged)
+    Q_PROPERTY(bool loadingDrivers READ loadingDrivers NOTIFY driversChanged)
     Q_PROPERTY(QString driverFilter READ driverFilter WRITE setDriverFilter NOTIFY driversChanged)
     Q_PROPERTY(QString driverHint READ driverHint WRITE setDriverHint NOTIFY driversChanged)
     Q_PROPERTY(QVariantList detectedDevices READ detectedDevices NOTIFY stateChanged)
@@ -44,6 +45,7 @@ public:
     QString statusMessage() const;
     bool statusIsError() const { return m_statusIsError; }
     QVariantList drivers() const { return m_filteredDrivers; }
+    bool loadingDrivers() const { return m_loadingDrivers; }
     QString driverFilter() const { return m_driverFilter; }
     QString driverHint() const { return m_driverHint; }
     QVariantList detectedDevices() const { return m_detectedList; }
@@ -53,7 +55,7 @@ public:
     Q_INVOKABLE void selectIndex(int index);
     Q_INVOKABLE void selectPrevious();
     Q_INVOKABLE void selectNext();
-    Q_INVOKABLE void loadDrivers();
+    Q_INVOKABLE void loadDrivers(bool force = false);
     Q_INVOKABLE void scanDevices();
     Q_INVOKABLE void setDriverFilter(const QString &filter);
     Q_INVOKABLE void setDriverHint(const QString &hint);
@@ -127,6 +129,7 @@ private:
     bool m_busy = false;
     bool m_scanning = false;
     bool m_driversLoaded = false;
+    bool m_loadingDrivers = false;
 
     StatusKind m_statusKind = StatusKind::None;
     QString m_statusArg;

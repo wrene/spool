@@ -47,6 +47,7 @@
   "Enter a printer URI (for example usb:// or ipp://).": "Indtast en printer-URI (for eksempel usb:// eller ipp://).",
   "Filter drivers": "Filtrer drivere",
   "Finished scanning for printers.": "Søgning efter printere er færdig.",
+  "Loading drivers…": "Indlæser drivere…",
   "Manufacturer": "Producent",
   "No active print jobs": "Ingen aktive udskriftsjob",
   "No matching drivers": "Ingen matchende drivere",

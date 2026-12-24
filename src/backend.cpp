@@ -38,6 +38,7 @@ Backend::Backend(PrinterService *service, FilePicker *filePicker, QObject *paren
     });
 
     refresh();
+    loadDrivers();
 }
 
 QVariantMap Backend::selectedItem() const {
@@ -120,6 +121,8 @@ void Backend::refresh() {
         m_jobs = snap.jobs;
         rebuildItems(keepId);
     });
+    if (m_driversLoaded)
+        loadDrivers(true);
 }
 
 void Backend::rebuildItems(const QString &preferId) {
@@ -243,13 +246,19 @@ void Backend::selectNext() {
         selectIndex(m_selectedIndex + 1);
 }
 
-void Backend::loadDrivers() {
-    if (m_driversLoaded) {
+void Backend::loadDrivers(bool force) {
+    if (m_loadingDrivers)
+        return;
+    if (m_driversLoaded && !force) {
         rebuildFilteredDrivers();
         return;
     }
+    m_loadingDrivers = true;
+    emit driversChanged();
     m_service->fetchDrivers([this](bool ok, const QList<DriverInfo> &drivers, const QString &error) {
+        m_loadingDrivers = false;
         if (!ok) {
+            emit driversChanged();
             setStatus(StatusKind::RawError, error, true);
             return;
         }

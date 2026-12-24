@@ -94,6 +94,16 @@ CupsPrinterService::CupsPrinterService(QObject *parent, const QString &sysfsUsbP
     setupWatchers();
 }
 
+CupsPrinterService::~CupsPrinterService() {
+    for (QProcess *proc : findChildren<QProcess *>()) {
+        proc->disconnect();
+        if (proc->state() != QProcess::NotRunning) {
+            proc->kill();
+            proc->waitForFinished(500);
+        }
+    }
+}
+
 void CupsPrinterService::setupWatchers() {
     auto *watcher = new QFileSystemWatcher(this);
     auto *debounce = new QTimer(this);

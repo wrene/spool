@@ -87,7 +87,7 @@ public:
     explicit CupsPrinterService(QObject *parent = nullptr, const QString &sysfsUsbPath = QStringLiteral("/sys/bus/usb/devices"),
                                 const QString &ppdDir = QStringLiteral("/etc/cups/ppd"),
                                 const QString &usbDevDir = QStringLiteral("/dev/usb"));
-    ~CupsPrinterService() override = default;
+    ~CupsPrinterService() override;
 
     void fetchSnapshot(SnapshotCallback callback) override;
     void fetchDrivers(DriversCallback callback) override;

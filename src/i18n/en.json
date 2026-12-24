@@ -47,6 +47,7 @@
   "Enter a printer URI (for example usb:// or ipp://).": "Enter a printer URI (for example usb:// or ipp://).",
   "Filter drivers": "Filter drivers",
   "Finished scanning for printers.": "Finished scanning for printers.",
+  "Loading drivers…": "Loading drivers…",
   "Manufacturer": "Manufacturer",
   "No active print jobs": "No active print jobs",
   "No matching drivers": "No matching drivers",
