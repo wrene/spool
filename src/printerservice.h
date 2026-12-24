@@ -109,6 +109,7 @@ public:
     static QList<DetectedDevice> parseDriverlessOutput(const QString &output);
     static QList<DetectedDevice> scanUsbPrinters(const QString &sysfsUsbPath);
     static QString readPpdNickName(const QString &ppdPath);
+    static QString parseLpoptionsModel(const QString &output);
     static QString buildUsbUri(const QString &manufacturer, const QString &product, const QString &serial);
     static QString sanitizeQueueName(const QString &raw);
     static QList<DriverInfo> rankDrivers(const QList<DriverInfo> &drivers, const QString &deviceHint,

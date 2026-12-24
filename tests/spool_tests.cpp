@@ -296,6 +296,17 @@ private slots:
         QCOMPARE(printers[1].stateMessage, QString("Paused by user"));
     }
 
+    void parsesLpoptionsModel() {
+        const QString quoted = QStringLiteral(
+            "copies=1 printer-info='Dell C1660w' "
+            "printer-make-and-model='Dell C1660 Foomatic/foo2hbpl1 (recommended)' printer-state=3");
+        QCOMPARE(CupsPrinterService::parseLpoptionsModel(quoted),
+                 QString("Dell C1660 Foomatic/foo2hbpl1 (recommended)"));
+
+        const QString bare = QStringLiteral("copies=1 printer-make-and-model=GenericPCL printer-state=3");
+        QCOMPARE(CupsPrinterService::parseLpoptionsModel(bare), QString("GenericPCL"));
+    }
+
     void parsesLpstatJobsAndDrivers() {
         const QString jobsText = QStringLiteral(
             "Dell_C1660w-14  sunny  24576  Thu 24 Dec 2026 00:45:00 AM CET\n"

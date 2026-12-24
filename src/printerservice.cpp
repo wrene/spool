@@ -159,6 +159,18 @@ QString CupsPrinterService::readPpdNickName(const QString &ppdPath) {
     return modelFallback;
 }
 
+QString CupsPrinterService::parseLpoptionsModel(const QString &output) {
+    // CUPS prints printer-make-and-model='...' when the value contains spaces,
+    // or printer-make-and-model=Value when it does not.
+    static const QRegularExpression quotedRe("(?:^|\\s)printer-make-and-model='([^']*)'");
+    if (const auto m = quotedRe.match(output); m.hasMatch())
+        return m.captured(1).trimmed();
+    static const QRegularExpression bareRe("(?:^|\\s)printer-make-and-model=(\\S+)");
+    if (const auto m = bareRe.match(output); m.hasMatch())
+        return m.captured(1).trimmed();
+    return {};
+}
+
 QString CupsPrinterService::buildUsbUri(const QString &manufacturer, const QString &product, const QString &serial) {
     const QString make = manufacturer.trimmed().isEmpty() ? QStringLiteral("Unknown") : manufacturer.trimmed();
     const QString prod = product.trimmed().isEmpty() ? QStringLiteral("Printer") : product.trimmed();
@@ -457,9 +469,41 @@ void CupsPrinterService::fetchSnapshot(SnapshotCallback callback) {
     }
 
     auto remaining = std::make_shared<int>(2);
-    auto finishOne = [state, remaining, callback] {
-        if (--(*remaining) == 0)
+    auto finishOne = [this, state, remaining, callback] {
+        if (--(*remaining) != 0)
+            return;
+
+        // /etc/cups/ppd/*.ppd is typically 0640 root:cups; query CUPS via
+        // lpoptions for any printer whose driver model was not readable directly.
+        const QString lpoptions = QStandardPaths::findExecutable(QStringLiteral("lpoptions"));
+        QList<int> missingModels;
+        if (!lpoptions.isEmpty() && state->cupsAvailable) {
+            for (int i = 0; i < state->printers.size(); ++i) {
+                if (state->printers[i].model.isEmpty())
+                    missingModels.append(i);
+            }
+        }
+        if (missingModels.isEmpty()) {
             callback(*state);
+            return;
+        }
+
+        auto optRemaining = std::make_shared<int>(missingModels.size());
+        for (int idx : missingModels) {
+            const QString name = state->printers[idx].name;
+            runProcessAsync(this, lpoptions, {QStringLiteral("-p"), name}, {},
+                            [state, idx, optRemaining, callback](int code, QProcess::ExitStatus status,
+                                                                 const QString &out, const QString &,
+                                                                 QProcess::ProcessError, bool started) {
+                                if (started && status == QProcess::NormalExit && code == 0) {
+                                    const QString model = parseLpoptionsModel(out);
+                                    if (!model.isEmpty())
+                                        state->printers[idx].model = model;
+                                }
+                                if (--(*optRemaining) == 0)
+                                    callback(*state);
+                            });
+        }
     };
 
     runProcessAsync(this, lpstat, {QStringLiteral("-p"), QStringLiteral("-d"), QStringLiteral("-v")}, {},
