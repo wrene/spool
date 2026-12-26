@@ -128,6 +128,7 @@ public:
     Q_INVOKABLE void reprintJob(const QString &jobId);
     Q_INVOKABLE void saveSelectedOptions(const QString &colorMode, const QString &duplex, const QString &paperSize,
                                          const QString &quality);
+    Q_INVOKABLE void setSelectedSnmpHost(const QString &host);
     Q_INVOKABLE void openSelectedWebPage();
     Q_INVOKABLE void startScanForSelected(const QString &source, const QString &colorMode, int dpi,
                                           const QString &pageSize, const QString &format, bool openAfter);
@@ -184,6 +185,7 @@ private:
         JobReprinted,
         SavingOptions,
         OptionsSaved,
+        SnmpHostUpdated,
         ScanDone,
         DocumentScanned,
         ScanCancelled,

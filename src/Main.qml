@@ -57,8 +57,8 @@ ApplicationWindow {
     property string printDuplex: "none"
     property string printPaperSize: "A4"
 
-    // Single-key shortcuts are disabled while a modal dialog owns the keyboard.
-    readonly property bool typing: addDialog.opened || confirmRemoveDialog.opened || quickPrintDialog.opened
+    // Single-key shortcuts are disabled while a modal dialog or text field owns the keyboard.
+    readonly property bool typing: addDialog.opened || confirmRemoveDialog.opened || quickPrintDialog.opened || snmpHostField.activeFocus
 
     function syncPrinterOptionsFromBackend() {
         const opts = backend.selectedOptions || ({})
@@ -1012,11 +1012,10 @@ ApplicationWindow {
                                 Layout.fillWidth: true
                                 spacing: 14
 
-                                // Toner & Supplies Card
+                                // Toner & Supplies Card (always visible: live CMYK bars when available, or USB SNMP setup)
                                 Rectangle {
                                     objectName: "tonerCard"
                                     Layout.fillWidth: true
-                                    visible: backend.selectedPrimarySupplies.length > 0 || backend.selectedExtraSupplies.length > 0
                                     implicitHeight: tonerCol.implicitHeight + 24
                                     radius: Math.min(4, theme.radius)
                                     color: win.surfaceTint
@@ -1039,10 +1038,19 @@ ApplicationWindow {
                                                 opacity: 0.6
                                             }
                                             Label {
-                                                visible: win.selected.suppliesFresh === true
+                                                visible: backend.selectedPrimarySupplies.length > 0 && win.selected.suppliesFresh === true
                                                 text: qsTr("just now")
                                                 font.pixelSize: 11
                                                 opacity: 0.55
+                                            }
+                                            Label {
+                                                visible: backend.selectedPrimarySupplies.length === 0
+                                                text: (win.selected.snmpHost || "") !== ""
+                                                      ? qsTr("No SNMP reply from %1").arg(win.selected.snmpHost || "")
+                                                      : qsTr("Unavailable over USB")
+                                                textFormat: Text.PlainText
+                                                font.pixelSize: 11
+                                                opacity: 0.6
                                             }
                                         }
 
@@ -1087,6 +1095,108 @@ ApplicationWindow {
                                                     font.pixelSize: 13
                                                     font.bold: modelData.isLow
                                                     color: modelData.isLow ? theme.colors.red : theme.foreground
+                                                }
+                                            }
+                                        }
+
+                                        // When USB/HBPL driver does not report marker-levels, show honest CMYK state + Wi-Fi SNMP setup
+                                        ColumnLayout {
+                                            objectName: "usbTonerFallback"
+                                            visible: backend.selectedPrimarySupplies.length === 0
+                                            Layout.fillWidth: true
+                                            spacing: 8
+
+                                            Repeater {
+                                                model: backend.selectedOptions.supportsColor !== false
+                                                       ? [
+                                                             { label: qsTr("Black"), swatch: theme.light ? "#3F3F46" : "#D4D4D8" },
+                                                             { label: qsTr("Cyan"), swatch: "#00BCD4" },
+                                                             { label: qsTr("Magenta"), swatch: "#E91E63" },
+                                                             { label: qsTr("Yellow"), swatch: "#FFD600" }
+                                                         ]
+                                                       : [{ label: qsTr("Black"), swatch: theme.light ? "#3F3F46" : "#D4D4D8" }]
+                                                delegate: RowLayout {
+                                                    required property var modelData
+                                                    Layout.fillWidth: true
+                                                    spacing: 12
+                                                    opacity: 0.55
+
+                                                    RowLayout {
+                                                        Layout.fillWidth: false
+                                                        Layout.preferredWidth: 88
+                                                        spacing: 6
+                                                        Rectangle {
+                                                            Layout.preferredWidth: 8
+                                                            Layout.preferredHeight: 8
+                                                            radius: 4
+                                                            color: modelData.swatch
+                                                        }
+                                                        Label {
+                                                            Layout.fillWidth: true
+                                                            text: modelData.label
+                                                            textFormat: Text.PlainText
+                                                            font.pixelSize: 12
+                                                            elide: Text.ElideRight
+                                                        }
+                                                    }
+
+                                                    Rectangle {
+                                                        Layout.fillWidth: true
+                                                        Layout.preferredWidth: 1
+                                                        Layout.preferredHeight: 6
+                                                        radius: 3
+                                                        color: Qt.rgba(theme.foreground.r, theme.foreground.g, theme.foreground.b, 0.14)
+                                                    }
+
+                                                    Label {
+                                                        Layout.preferredWidth: 32
+                                                        horizontalAlignment: Text.AlignRight
+                                                        text: "—"
+                                                        font.pixelSize: 12
+                                                    }
+                                                }
+                                            }
+
+                                            Label {
+                                                Layout.fillWidth: true
+                                                Layout.topMargin: 2
+                                                text: qsTr("USB drivers like foo2hbpl do not report toner levels. Enter the printer's Wi-Fi IP to read live CMYK levels via SNMP.")
+                                                font.pixelSize: 11
+                                                opacity: 0.7
+                                                wrapMode: Text.Wrap
+                                            }
+
+                                            RowLayout {
+                                                Layout.fillWidth: true
+                                                spacing: 8
+
+                                                TextField {
+                                                    id: snmpHostField
+                                                    objectName: "snmpHostField"
+                                                    Layout.fillWidth: true
+                                                    text: win.selected.snmpHost || ""
+                                                    placeholderText: qsTr("Printer Wi-Fi IP (e.g. 192.168.2.50)")
+                                                    onAccepted: backend.setSelectedSnmpHost(text)
+                                                }
+
+                                                Button {
+                                                    objectName: "checkSnmpButton"
+                                                    text: qsTr("Check SNMP")
+                                                    enabled: !backend.busy && snmpHostField.text.trim() !== ""
+                                                    Material.roundedScale: theme.radius
+                                                    focusPolicy: Qt.NoFocus
+                                                    onClicked: backend.setSelectedSnmpHost(snmpHostField.text)
+                                                }
+
+                                                ToolButton {
+                                                    visible: (win.selected.snmpHost || "") !== ""
+                                                    text: qsTr("Clear")
+                                                    Material.roundedScale: theme.radius
+                                                    focusPolicy: Qt.NoFocus
+                                                    onClicked: {
+                                                        snmpHostField.text = ""
+                                                        backend.setSelectedSnmpHost("")
+                                                    }
                                                 }
                                             }
                                         }
@@ -1171,7 +1281,7 @@ ApplicationWindow {
                                     }
                                 }
 
-                                // Structured 2x2 Action Button Grid + Quick Print
+                                // Structured Action Button Grid
                                 ColumnLayout {
                                     Layout.fillWidth: true
                                     spacing: 8
@@ -1183,7 +1293,7 @@ ApplicationWindow {
                                         ActionCardButton {
                                             objectName: "printFileButton"
                                             Layout.fillWidth: true
-                                            Layout.preferredWidth: 200
+                                            Layout.preferredWidth: 1
                                             iconName: "upload"
                                             label: qsTr("Print file…")
                                             keyHint: "O"
@@ -1195,24 +1305,13 @@ ApplicationWindow {
                                         ActionCardButton {
                                             objectName: "testPageButton"
                                             Layout.fillWidth: true
-                                            Layout.preferredWidth: 190
+                                            Layout.preferredWidth: 1
                                             iconName: "testpage"
                                             label: backend.confirmingTestPage ? qsTr("Click again to print") : qsTr("Test page")
                                             keyHint: "T"
                                             accentActive: backend.confirmingTestPage
                                             buttonEnabled: !backend.busy && win.selected.enabled === true
                                             onClicked: backend.requestTestPageForSelected()
-                                        }
-
-                                        ActionCardButton {
-                                            objectName: "colorTestButton"
-                                            visible: backend.selectedOptions.supportsColor !== false
-                                            Layout.preferredWidth: 118
-                                            iconName: "palette"
-                                            label: qsTr("CMYK")
-                                            keyHint: "C"
-                                            buttonEnabled: !backend.busy && win.selected.enabled === true
-                                            onClicked: backend.printColorTestPageForSelected()
                                         }
                                     }
 
@@ -1404,8 +1503,21 @@ ApplicationWindow {
                                             spacing: 8
 
                                             ActionCardButton {
+                                                objectName: "colorTestButton"
+                                                visible: backend.selectedOptions.supportsColor !== false
+                                                Layout.fillWidth: true
+                                                Layout.preferredWidth: 1
+                                                iconName: "palette"
+                                                label: qsTr("CMYK test")
+                                                keyHint: "C"
+                                                buttonEnabled: !backend.busy && win.selected.enabled === true
+                                                onClicked: backend.printColorTestPageForSelected()
+                                            }
+
+                                            ActionCardButton {
                                                 objectName: "defaultButton"
                                                 Layout.fillWidth: true
+                                                Layout.preferredWidth: 1
                                                 iconName: "star"
                                                 label: qsTr("Set as default")
                                                 keyHint: "D"
@@ -1416,6 +1528,7 @@ ApplicationWindow {
                                             ActionCardButton {
                                                 objectName: "removeButton"
                                                 Layout.fillWidth: true
+                                                Layout.preferredWidth: 1
                                                 iconName: "trash"
                                                 label: qsTr("Remove")
                                                 keyHint: "Del"

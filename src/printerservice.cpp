@@ -12,9 +12,12 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QFileSystemWatcher>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QProcess>
 #include <QProcessEnvironment>
 #include <QRegularExpression>
+#include <QSaveFile>
 #include <QStandardPaths>
 #include <QTcpSocket>
 #include <QTimer>
@@ -182,10 +185,55 @@ CupsPrinterService::CupsPrinterService(QObject *parent, const QString &sysfsUsbP
       m_sysfsUsbPath(sysfsUsbPath),
       m_ppdDir(ppdDir),
       m_usbDevDir(usbDevDir),
+      m_configPath(QStandardPaths::writableLocation(QStandardPaths::ConfigLocation)
+                   + QStringLiteral("/spool/printers.json")),
       m_snmp(new SnmpClient(this)),
       m_scanner(new EsclScanner(this)) {
+    loadPrinterConfig();
     setupWatchers();
     setupCupsDbusListener();
+}
+
+void CupsPrinterService::loadPrinterConfig() {
+    m_snmpHosts.clear();
+    QFile file(m_configPath);
+    if (!file.open(QIODevice::ReadOnly))
+        return;
+    const QJsonObject root = QJsonDocument::fromJson(file.readAll()).object();
+    for (auto it = root.begin(); it != root.end(); ++it) {
+        const QString host = it.value().toObject().value(QStringLiteral("snmpHost")).toString().trimmed();
+        if (!host.isEmpty())
+            m_snmpHosts.insert(it.key(), host);
+    }
+}
+
+void CupsPrinterService::savePrinterConfig() const {
+    if (m_configPath.isEmpty())
+        return;
+    QDir().mkpath(QFileInfo(m_configPath).absolutePath());
+    QJsonObject root;
+    for (auto it = m_snmpHosts.constBegin(); it != m_snmpHosts.constEnd(); ++it) {
+        if (it.value().trimmed().isEmpty())
+            continue;
+        QJsonObject entry;
+        entry.insert(QStringLiteral("snmpHost"), it.value().trimmed());
+        root.insert(it.key(), entry);
+    }
+    QSaveFile out(m_configPath);
+    out.setDirectWriteFallback(false);
+    if (out.open(QIODevice::WriteOnly)) {
+        out.write(QJsonDocument(root).toJson(QJsonDocument::Indented));
+        out.commit();
+    }
+}
+
+void CupsPrinterService::setPrinterSnmpHost(const QString &printerName, const QString &host) {
+    const QString clean = host.trimmed();
+    if (clean.isEmpty())
+        m_snmpHosts.remove(printerName);
+    else
+        m_snmpHosts.insert(printerName, clean);
+    savePrinterConfig();
 }
 
 CupsPrinterService::~CupsPrinterService() {
@@ -320,6 +368,15 @@ QString CupsPrinterService::sanitizeQueueName(const QString &raw) {
     return out;
 }
 
+QString CupsPrinterService::friendlyPrinterName(const QString &queueName, const QString &printerInfo) {
+    const QString info = printerInfo.trimmed();
+    if (!info.isEmpty() && !info.contains(QLatin1Char('_')))
+        return info;
+    QString clean = info.isEmpty() ? queueName.trimmed() : info;
+    clean.replace(QLatin1Char('_'), QLatin1Char(' '));
+    return clean.simplified();
+}
+
 QString CupsPrinterService::friendlyMediaName(const QString &pwgMedia) {
     const QString m = pwgMedia.trimmed().toLower();
     if (m.contains(QStringLiteral("iso_a4")) || m == QStringLiteral("a4"))
@@ -400,6 +457,8 @@ bool CupsPrinterService::isUsbPrinterConnected(const PrinterInfo &printer, const
 }
 
 QString CupsPrinterService::deriveWebUrl(const PrinterInfo &printer) {
+    if (!printer.snmpHost.trimmed().isEmpty())
+        return QStringLiteral("http://%1/").arg(printer.snmpHost.trimmed());
     if (!printer.webUrl.isEmpty() && !printer.webUrl.startsWith(QStringLiteral("http://localhost:631")))
         return printer.webUrl;
     const QString host = extractNetworkHost(printer.uri, nullptr);
@@ -452,6 +511,8 @@ void CupsPrinterService::applyIppPrinterAttributes(const QString &ipptoolOutput,
             }
             if (!sizes.isEmpty())
                 printer->options.supportedPaperSizes = sizes;
+        } else if (key == QStringLiteral("printer-info") && !val.isEmpty()) {
+            printer->displayName = friendlyPrinterName(printer->name, val);
         } else if (key == QStringLiteral("printer-make-and-model") && printer->model.isEmpty() && !val.isEmpty()) {
             printer->model = val;
         } else if (key == QStringLiteral("printer-more-info") && !val.isEmpty()
@@ -748,6 +809,7 @@ QList<PrinterInfo> CupsPrinterService::parseLpstatStatus(const QString &output, 
     result.reserve(order.size());
     for (const QString &name : order) {
         PrinterInfo info = map.value(name);
+        info.displayName = friendlyPrinterName(info.name);
         info.isDefault = (!defaultPrinter.isEmpty() && info.name == defaultPrinter);
         if (!ppdDir.isEmpty())
             info.model = readPpdNickName(ppdDir + QLatin1Char('/') + info.name + QStringLiteral(".ppd"));
@@ -967,9 +1029,11 @@ void CupsPrinterService::enrichPrinterAsync(PrinterInfo *printer, std::function<
     const bool canIpp = !ipptool.isEmpty() && QFileInfo::exists(attrTest);
 
     int port = 631;
-    const QString netHost = extractNetworkHost(printer->uri, &port);
-    const bool isNetwork = !netHost.isEmpty() && netHost != QStringLiteral("localhost")
-                        && netHost != QStringLiteral("127.0.0.1");
+    const QString uriHost = extractNetworkHost(printer->uri, &port);
+    const bool isNetwork = !uriHost.isEmpty() && uriHost != QStringLiteral("localhost")
+                        && uriHost != QStringLiteral("127.0.0.1");
+    const QString snmpTarget = !printer->snmpHost.trimmed().isEmpty() ? printer->snmpHost.trimmed()
+                                                                      : (isNetwork ? uriHost : QString());
 
     auto remaining = std::make_shared<int>(1);
     auto stepDone = [remaining, done]() {
@@ -982,29 +1046,31 @@ void CupsPrinterService::enrichPrinterAsync(PrinterInfo *printer, std::function<
         const QString cupsUri = QStringLiteral("ipp://localhost/printers/%1")
                                     .arg(QString::fromUtf8(QUrl::toPercentEncoding(printer->name)));
         runProcessAsync(this, ipptool, {QStringLiteral("-tv"), cupsUri, attrTest}, {},
-                        [this, printer, isNetwork, netHost, ipptool, attrTest, stepDone](
+                        [this, printer, isNetwork, snmpTarget, ipptool, attrTest, stepDone](
                             int code, QProcess::ExitStatus status, const QString &out, const QString &,
                             QProcess::ProcessError, bool started) {
                             if (started && status == QProcess::NormalExit && code == 0)
                                 applyIppPrinterAttributes(out, printer);
 
-                            // For network printers, query the printer directly (or via SNMP) for live toner levels.
-                            if (isNetwork && printer->supplies.isEmpty()) {
-                                const bool directIpp = printer->uri.startsWith(QStringLiteral("ipp://"))
-                                                    || printer->uri.startsWith(QStringLiteral("ipps://"));
+                            // Query direct IPP or SNMP Printer-MIB for live toner levels
+                            // (including USB printers that have a Wi-Fi IP configured).
+                            if (!snmpTarget.isEmpty() && printer->supplies.isEmpty()) {
+                                const bool directIpp = isNetwork
+                                                    && (printer->uri.startsWith(QStringLiteral("ipp://"))
+                                                        || printer->uri.startsWith(QStringLiteral("ipps://")));
                                 if (directIpp) {
                                     runProcessAsync(
                                         this, ipptool, {QStringLiteral("-T"), QStringLiteral("2"), QStringLiteral("-tv"),
                                                         printer->uri, attrTest},
                                         {},
-                                        [this, printer, netHost, stepDone](int c2, QProcess::ExitStatus s2,
-                                                                           const QString &o2, const QString &,
-                                                                           QProcess::ProcessError, bool st2) {
+                                        [this, printer, snmpTarget, stepDone](int c2, QProcess::ExitStatus s2,
+                                                                              const QString &o2, const QString &,
+                                                                              QProcess::ProcessError, bool st2) {
                                             if (st2 && s2 == QProcess::NormalExit && c2 == 0)
                                                 applyIppPrinterAttributes(o2, printer);
                                             if (printer->supplies.isEmpty()) {
                                                 m_snmp->queryPrinterSupplies(
-                                                    netHost, [printer, stepDone](const QList<SnmpSupplyReading> &readings) {
+                                                    snmpTarget, [printer, stepDone](const QList<SnmpSupplyReading> &readings) {
                                                         for (const SnmpSupplyReading &r : readings) {
                                                             const int pct =
                                                                 r.maxCapacity > 0
@@ -1030,7 +1096,7 @@ void CupsPrinterService::enrichPrinterAsync(PrinterInfo *printer, std::function<
                                     return;
                                 }
                                 m_snmp->queryPrinterSupplies(
-                                    netHost, [printer, stepDone](const QList<SnmpSupplyReading> &readings) {
+                                    snmpTarget, [printer, stepDone](const QList<SnmpSupplyReading> &readings) {
                                         for (const SnmpSupplyReading &r : readings) {
                                             const int pct =
                                                 r.maxCapacity > 0
@@ -1057,7 +1123,7 @@ void CupsPrinterService::enrichPrinterAsync(PrinterInfo *printer, std::function<
 
     if (isNetwork) {
         (*remaining)++;
-        probeNetworkReachability(netHost, port, [printer, stepDone](bool reachable) {
+        probeNetworkReachability(uriHost, port, [printer, stepDone](bool reachable) {
             if (!reachable) {
                 printer->state = QStringLiteral("offline");
                 printer->hasAlert = true;
@@ -1093,8 +1159,9 @@ void CupsPrinterService::fetchSnapshot(SnapshotCallback callback) {
             return;
         }
 
-        // Fast USB unplug detection against live sysfs devices.
+        // Fast USB unplug detection and saved SNMP Wi-Fi host injection.
         for (PrinterInfo &p : state->printers) {
+            p.snmpHost = m_snmpHosts.value(p.name);
             if (p.uri.startsWith(QStringLiteral("usb://"), Qt::CaseInsensitive)
                 && !isUsbPrinterConnected(p, state->detectedDevices)) {
                 p.state = QStringLiteral("offline");
@@ -1678,6 +1745,7 @@ void CupsPrinterService::cancelScan() {
 DemoPrinterService::DemoPrinterService(QObject *parent) : PrinterService(parent) {
     PrinterInfo desk;
     desk.name = QStringLiteral("Desk_Color_Laser");
+    desk.displayName = QStringLiteral("Desk Color Laser");
     desk.uri = QStringLiteral("ipps://desk-laser.local:631/ipp/print");
     desk.model = QStringLiteral("Acme Color Laser C1660w MFP");
     desk.state = QStringLiteral("printing");
@@ -1710,6 +1778,7 @@ DemoPrinterService::DemoPrinterService(QObject *parent) : PrinterService(parent)
 
     PrinterInfo studio;
     studio.name = QStringLiteral("Studio_Mono");
+    studio.displayName = QStringLiteral("Studio Mono");
     studio.uri = QStringLiteral("usb://Acme/Mono%20Laser%202400?serial=DEMO0099");
     studio.model = QStringLiteral("Generic PCL Laser Printer");
     studio.state = QStringLiteral("error");
@@ -1891,6 +1960,15 @@ void DemoPrinterService::savePrinterOptions(const QString &printerName, const Pr
         }
     }
     callback(true, {});
+}
+
+void DemoPrinterService::setPrinterSnmpHost(const QString &printerName, const QString &host) {
+    for (auto &p : m_printers) {
+        if (p.name == printerName) {
+            p.snmpHost = host.trimmed();
+            p.webUrl = CupsPrinterService::deriveWebUrl(p);
+        }
+    }
 }
 
 void DemoPrinterService::startScan(const EsclScanRequest &request, ScanProgressCallback onProgress,

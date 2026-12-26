@@ -157,6 +157,8 @@ QString Backend::statusMessage() const {
         return tr("Saving defaults for %1…").arg(m_statusArg);
     case StatusKind::OptionsSaved:
         return tr("Saved defaults for %1.").arg(m_statusArg);
+    case StatusKind::SnmpHostUpdated:
+        return tr("Updated network toner address for %1.").arg(m_statusArg);
     case StatusKind::ScanDone:
         return tr("Finished scanning for printers.");
     case StatusKind::DocumentScanned:
@@ -307,10 +309,12 @@ void Backend::rebuildItems(const QString &preferId) {
         QVariantMap map;
         map.insert(QStringLiteral("kind"), QStringLiteral("printer"));
         map.insert(QStringLiteral("id"), p.name);
-        map.insert(QStringLiteral("title"), p.name);
+        const QString title = p.displayName.isEmpty() ? CupsPrinterService::friendlyPrinterName(p.name) : p.displayName;
+        map.insert(QStringLiteral("title"), title);
         map.insert(QStringLiteral("subtitle"), p.model.isEmpty() ? p.uri : p.model);
         map.insert(QStringLiteral("model"), p.model);
         map.insert(QStringLiteral("uri"), p.uri);
+        map.insert(QStringLiteral("snmpHost"), p.snmpHost);
         map.insert(QStringLiteral("state"), p.state);
         map.insert(QStringLiteral("stateMessage"), p.stateMessage);
         map.insert(QStringLiteral("stateReason"), p.stateReason);
@@ -930,6 +934,17 @@ void Backend::saveSelectedOptions(const QString &colorMode, const QString &duple
         setStatus(StatusKind::OptionsSaved, name);
         refresh();
     });
+}
+
+void Backend::setSelectedSnmpHost(const QString &host) {
+    const QVariantMap sel = selectedItem();
+    if (m_busy || sel.value(QStringLiteral("kind")).toString() != QStringLiteral("printer"))
+        return;
+    const QString name = sel.value(QStringLiteral("id")).toString();
+    const QString title = sel.value(QStringLiteral("title")).toString();
+    m_service->setPrinterSnmpHost(name, host.trimmed());
+    setStatus(StatusKind::SnmpHostUpdated, title.isEmpty() ? name : title);
+    refresh();
 }
 
 void Backend::openSelectedWebPage() {

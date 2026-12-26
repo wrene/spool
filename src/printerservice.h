@@ -28,8 +28,10 @@ struct PrinterOptions {
 };
 
 struct PrinterInfo {
-    QString name;
+    QString name;        // Raw CUPS queue ID (e.g. "Dell_C1660w_Color_Printer")
+    QString displayName; // Clean human-readable name without underscores
     QString uri;
+    QString snmpHost;    // Optional Wi-Fi/LAN IP or hostname for SNMP toner & EWS on USB printers
     QString model;
     QString state; // "idle", "printing", "paused", "sleeping", "offline", "error"
     QString stateMessage;
@@ -130,6 +132,7 @@ public:
     virtual void reprintJob(const QString &jobId, ActionCallback callback) = 0;
     virtual void savePrinterOptions(const QString &printerName, const PrinterOptions &options,
                                     ActionCallback callback) = 0;
+    virtual void setPrinterSnmpHost(const QString &printerName, const QString &host) = 0;
     virtual void startScan(const EsclScanRequest &request, ScanProgressCallback onProgress,
                            ScanFinishedCallback onFinished) = 0;
     virtual void cancelScan() = 0;
@@ -174,6 +177,7 @@ public:
     void reprintJob(const QString &jobId, ActionCallback callback) override;
     void savePrinterOptions(const QString &printerName, const PrinterOptions &options,
                             ActionCallback callback) override;
+    void setPrinterSnmpHost(const QString &printerName, const QString &host) override;
     void startScan(const EsclScanRequest &request, ScanProgressCallback onProgress,
                    ScanFinishedCallback onFinished) override;
     void cancelScan() override;
@@ -188,6 +192,7 @@ public:
     static QString parseLpoptionsModel(const QString &output);
     static QString buildUsbUri(const QString &manufacturer, const QString &product, const QString &serial);
     static QString sanitizeQueueName(const QString &raw);
+    static QString friendlyPrinterName(const QString &queueName, const QString &printerInfo = {});
     static QList<DriverInfo> rankDrivers(const QList<DriverInfo> &drivers, const QString &deviceHint,
                                          const QString &filterText);
     static void applyIppPrinterAttributes(const QString &ipptoolOutput, PrinterInfo *printer);
@@ -211,9 +216,14 @@ private:
     void enrichPrinterAsync(PrinterInfo *printer, std::function<void()> done);
     void probeNetworkReachability(const QString &host, int port, std::function<void(bool reachable)> done);
 
+    void loadPrinterConfig();
+    void savePrinterConfig() const;
+
     QString m_sysfsUsbPath;
     QString m_ppdDir;
     QString m_usbDevDir;
+    QString m_configPath;
+    QHash<QString, QString> m_snmpHosts;
     SnmpClient *m_snmp = nullptr;
     EsclScanner *m_scanner = nullptr;
     QTimer *m_dbusDebounce = nullptr;
@@ -246,6 +256,7 @@ public:
     void reprintJob(const QString &jobId, ActionCallback callback) override;
     void savePrinterOptions(const QString &printerName, const PrinterOptions &options,
                             ActionCallback callback) override;
+    void setPrinterSnmpHost(const QString &printerName, const QString &host) override;
     void startScan(const EsclScanRequest &request, ScanProgressCallback onProgress,
                    ScanFinishedCallback onFinished) override;
     void cancelScan() override;

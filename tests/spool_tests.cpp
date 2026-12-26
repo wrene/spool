@@ -332,6 +332,13 @@ public:
         callback(true, {});
     }
 
+    void setPrinterSnmpHost(const QString &printerName, const QString &host) override {
+        for (auto &p : printers) {
+            if (p.name == printerName)
+                p.snmpHost = host.trimmed();
+        }
+    }
+
     void startScan(const EsclScanRequest &request, ScanProgressCallback onProgress,
                    ScanFinishedCallback onFinished) override {
         ++scanCalls;
@@ -724,10 +731,12 @@ private slots:
         window->requestActivate();
         QVERIFY(QTest::qWaitForWindowActive(window));
 
-        // Configured printer with toner bars and scanner tabs is shown.
+        // Configured printer with clean friendly name (no underscores), toner bars, and scanner tabs is shown.
         auto *detailTitle = item(window->contentItem(), "detailTitle");
         QVERIFY(detailTitle);
-        QCOMPARE(detailTitle->property("text").toString(), QString("Desk_Color_Laser"));
+        QCOMPARE(detailTitle->property("text").toString(), QString("Desk Color Laser"));
+        QCOMPARE(CupsPrinterService::friendlyPrinterName(QStringLiteral("Dell_C1660w_Color_Printer")),
+                 QString("Dell C1660w Color Printer"));
         auto *tonerCard = item(window->contentItem(), "tonerCard");
         QVERIFY(tonerCard && tonerCard->property("visible").toBool());
 
