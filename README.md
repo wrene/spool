@@ -36,3 +36,18 @@ cmake --install build --prefix ~/.local
 ```
 
 Requires CUPS (`cups`, `cups-filters`), `avahi`, and `cups-pk-helper` (or `polkit` for `pkexec lpadmin`) for adding, pausing, or removing printers. Multi-page feeder PDF scans optionally use `pdfunite` (`poppler`).
+
+## USB toner status (Dell / Fuji Xerox HBPL)
+
+Spool reads live CMYK toner levels over USB from printers that embed a Base64 `STS:` block in their IEEE 1284 Device ID (such as the Dell C1660w). To allow unprivileged read-only queries on `/dev/usb/lp*`, install the bundled udev rule:
+
+```bash
+sudo install -m 0644 share/70-spool-usb-status.rules /etc/udev/rules.d/70-spool-usb-status.rules
+sudo udevadm control --reload-rules && sudo udevadm trigger --subsystem-match=usbmisc
+```
+
+## Companion repos
+
+- **Omarchy bar widget:** `../spool-plugin` (`wrene.spool`)
+- **Dell C1660w driver (`foo2hbpl1` + PPD, GPL-2.0):** `../dell-c1660w-driver`
+

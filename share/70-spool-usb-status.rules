@@ -1,0 +1,2 @@
+# Allow read-only IEEE 1284 status queries (LPIOC_GET_DEVICE_ID) from USB printers
+SUBSYSTEM=="usbmisc", KERNEL=="lp[0-9]*", MODE="0664", TAG+="uaccess"
