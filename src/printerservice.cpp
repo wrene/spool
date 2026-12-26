@@ -1,10 +1,12 @@
 #include "printerservice.h"
+#include "snmpclient.h"
 
 #include <QDBusConnection>
 #include <QDBusError>
 #include <QDBusMessage>
 #include <QDBusPendingCallWatcher>
 #include <QDBusPendingReply>
+#include <QDateTime>
 #include <QDir>
 #include <QEventLoopLocker>
 #include <QFile>
@@ -14,6 +16,7 @@
 #include <QProcessEnvironment>
 #include <QRegularExpression>
 #include <QStandardPaths>
+#include <QTcpSocket>
 #include <QTimer>
 #include <QUrl>
 #include <algorithm>
@@ -43,33 +46,50 @@ void runProcessAsync(QObject *parent, const QString &program, const QStringList 
                      const QByteArray &stdinData,
                      std::function<void(int exitCode, QProcess::ExitStatus status, const QString &stdoutText,
                                         const QString &stderrText, QProcess::ProcessError startError, bool started)>
-                         callback) {
+                         callback,
+                     int timeoutMs = 15000) {
     auto *proc = new QProcess(parent);
     proc->setProcessEnvironment(cLocaleEnv());
     auto finished = std::make_shared<bool>(false);
+    auto *timer = new QTimer(proc);
+    timer->setSingleShot(true);
 
-    QObject::connect(proc, &QProcess::errorOccurred, parent, [proc, finished, callback](QProcess::ProcessError err) {
+    QObject::connect(timer, &QTimer::timeout, parent, [proc, finished, callback]() {
         if (*finished)
             return;
-        if (err == QProcess::FailedToStart) {
-            *finished = true;
-            const QString errText = proc->errorString();
-            proc->deleteLater();
-            callback(-1, QProcess::CrashExit, {}, errText, err, false);
-        }
+        *finished = true;
+        proc->kill();
+        proc->deleteLater();
+        callback(-1, QProcess::CrashExit, {}, QStringLiteral("Timed out"), QProcess::Timedout, false);
     });
 
+    QObject::connect(proc, &QProcess::errorOccurred, parent,
+                     [proc, timer, finished, callback](QProcess::ProcessError err) {
+                         if (*finished)
+                             return;
+                         if (err == QProcess::FailedToStart) {
+                             *finished = true;
+                             timer->stop();
+                             const QString errText = proc->errorString();
+                             proc->deleteLater();
+                             callback(-1, QProcess::CrashExit, {}, errText, err, false);
+                         }
+                     });
+
     QObject::connect(proc, qOverload<int, QProcess::ExitStatus>(&QProcess::finished), parent,
-                     [proc, finished, callback](int code, QProcess::ExitStatus status) {
+                     [proc, timer, finished, callback](int code, QProcess::ExitStatus status) {
                          if (*finished)
                              return;
                          *finished = true;
+                         timer->stop();
                          const QString out = QString::fromUtf8(proc->readAllStandardOutput());
                          const QString err = QString::fromUtf8(proc->readAllStandardError());
                          proc->deleteLater();
                          callback(code, status, out, err, QProcess::UnknownError, true);
                      });
 
+    if (timeoutMs > 0)
+        timer->start(timeoutMs);
     proc->start(program, args);
     if (!stdinData.isEmpty()) {
         proc->write(stdinData);
@@ -86,12 +106,86 @@ bool isCupsUnavailableError(const QString &stderrText) {
         || lower.contains(QStringLiteral("no such file or directory"));
 }
 
+QString numericJobId(const QString &jobId) {
+    const qsizetype dash = jobId.lastIndexOf(QLatin1Char('-'));
+    return dash >= 0 ? jobId.mid(dash + 1) : jobId;
+}
+
+QString sanitizeColorHex(const QString &raw, const QString &name) {
+    const QString trimmed = raw.trimmed();
+    static const QRegularExpression hexRe(QStringLiteral("^#[0-9A-Fa-f]{6}$"));
+    if (hexRe.match(trimmed).hasMatch()) {
+        // Pure #000000 is invisible on dark tracks; lift black slightly for legibility.
+        if (trimmed.compare(QStringLiteral("#000000"), Qt::CaseInsensitive) == 0)
+            return QStringLiteral("#D4D4D8");
+        return trimmed.toUpper();
+    }
+    return SnmpClient::inferColorHexFromName(name);
+}
+
+QString normalizeSupplyType(const QString &ippType, const QString &name) {
+    const QString lower = ippType.toLower();
+    if (lower.contains(QStringLiteral("waste")))
+        return QStringLiteral("waste");
+    if (lower.contains(QStringLiteral("opc")) || lower.contains(QStringLiteral("drum"))
+        || lower.contains(QStringLiteral("developer")))
+        return QStringLiteral("drum");
+    if (lower.contains(QStringLiteral("fuser")) || lower.contains(QStringLiteral("transfer")))
+        return QStringLiteral("fuser");
+    if (lower.contains(QStringLiteral("ink")))
+        return QStringLiteral("ink");
+    if (lower.contains(QStringLiteral("toner")))
+        return QStringLiteral("toner");
+    return SnmpClient::inferSupplyTypeFromName(name);
+}
+
+QString normalizePaperKeywordToCupsOption(const QString &paper) {
+    if (paper == QStringLiteral("Letter"))
+        return QStringLiteral("na_letter_8.5x11in");
+    if (paper == QStringLiteral("Legal"))
+        return QStringLiteral("na_legal_8.5x14in");
+    if (paper == QStringLiteral("A5"))
+        return QStringLiteral("iso_a5_148x210mm");
+    if (paper == QStringLiteral("A3"))
+        return QStringLiteral("iso_a3_297x420mm");
+    if (paper == QStringLiteral("Executive"))
+        return QStringLiteral("na_executive_7.25x10.5in");
+    return QStringLiteral("iso_a4_210x297mm");
+}
+
+QString extractNetworkHost(const QString &uri, int *outPort) {
+    QUrl url(uri);
+    const QString scheme = url.scheme().toLower();
+    if (scheme != QStringLiteral("ipp") && scheme != QStringLiteral("ipps") && scheme != QStringLiteral("http")
+        && scheme != QStringLiteral("https") && scheme != QStringLiteral("socket") && scheme != QStringLiteral("lpd"))
+        return {};
+    if (outPort) {
+        int defaultPort = 631;
+        if (scheme == QStringLiteral("ipps") || scheme == QStringLiteral("https"))
+            defaultPort = 443;
+        else if (scheme == QStringLiteral("http"))
+            defaultPort = 80;
+        else if (scheme == QStringLiteral("socket"))
+            defaultPort = 9100;
+        else if (scheme == QStringLiteral("lpd"))
+            defaultPort = 515;
+        *outPort = url.port(defaultPort);
+    }
+    return url.host();
+}
+
 } // namespace
 
 CupsPrinterService::CupsPrinterService(QObject *parent, const QString &sysfsUsbPath, const QString &ppdDir,
                                        const QString &usbDevDir)
-    : PrinterService(parent), m_sysfsUsbPath(sysfsUsbPath), m_ppdDir(ppdDir), m_usbDevDir(usbDevDir) {
+    : PrinterService(parent),
+      m_sysfsUsbPath(sysfsUsbPath),
+      m_ppdDir(ppdDir),
+      m_usbDevDir(usbDevDir),
+      m_snmp(new SnmpClient(this)),
+      m_scanner(new EsclScanner(this)) {
     setupWatchers();
+    setupCupsDbusListener();
 }
 
 CupsPrinterService::~CupsPrinterService() {
@@ -138,6 +232,29 @@ void CupsPrinterService::setupWatchers() {
     rearm();
 }
 
+void CupsPrinterService::setupCupsDbusListener() {
+    m_dbusDebounce = new QTimer(this);
+    m_dbusDebounce->setSingleShot(true);
+    m_dbusDebounce->setInterval(300);
+    connect(m_dbusDebounce, &QTimer::timeout, this, &PrinterService::hardwareChanged);
+
+    QDBusConnection bus = QDBusConnection::systemBus();
+    if (!bus.isConnected())
+        return;
+
+    const QString iface = QStringLiteral("org.cups.cupsd.Notifier");
+    const QString path = QStringLiteral("/org/cups/cupsd/Notifier");
+    for (const char *sig : {"JobCreated", "JobCompleted", "JobState", "PrinterStateChanged", "PrinterAdded",
+                            "PrinterDeleted", "PrinterModified"}) {
+        bus.connect(QString(), path, iface, QString::fromLatin1(sig), this, SLOT(onCupsDbusEvent()));
+    }
+}
+
+void CupsPrinterService::onCupsDbusEvent() {
+    if (m_dbusDebounce)
+        m_dbusDebounce->start();
+}
+
 QString CupsPrinterService::readPpdNickName(const QString &ppdPath) {
     QFile file(ppdPath);
     if (!file.open(QIODevice::ReadOnly))
@@ -160,8 +277,6 @@ QString CupsPrinterService::readPpdNickName(const QString &ppdPath) {
 }
 
 QString CupsPrinterService::parseLpoptionsModel(const QString &output) {
-    // CUPS prints printer-make-and-model='...' when the value contains spaces,
-    // or printer-make-and-model=Value when it does not.
     static const QRegularExpression quotedRe("(?:^|\\s)printer-make-and-model='([^']*)'");
     if (const auto m = quotedRe.match(output); m.hasMatch())
         return m.captured(1).trimmed();
@@ -203,6 +318,365 @@ QString CupsPrinterService::sanitizeQueueName(const QString &raw) {
     if (out.size() > 64)
         out.truncate(64);
     return out;
+}
+
+QString CupsPrinterService::friendlyMediaName(const QString &pwgMedia) {
+    const QString m = pwgMedia.trimmed().toLower();
+    if (m.contains(QStringLiteral("iso_a4")) || m == QStringLiteral("a4"))
+        return QStringLiteral("A4");
+    if (m.contains(QStringLiteral("na_letter")) || m == QStringLiteral("letter"))
+        return QStringLiteral("Letter");
+    if (m.contains(QStringLiteral("na_legal")) || m == QStringLiteral("legal"))
+        return QStringLiteral("Legal");
+    if (m.contains(QStringLiteral("iso_a3")) || m == QStringLiteral("a3"))
+        return QStringLiteral("A3");
+    if (m.contains(QStringLiteral("iso_a5")) || m == QStringLiteral("a5"))
+        return QStringLiteral("A5");
+    if (m.contains(QStringLiteral("executive")))
+        return QStringLiteral("Executive");
+    if (m.contains(QStringLiteral("number-10")) || m.contains(QStringLiteral("env")))
+        return QStringLiteral("Envelope");
+    return {};
+}
+
+QString CupsPrinterService::friendlyStateReason(const QString &reasonKeyword) {
+    QString k = reasonKeyword.trimmed().toLower();
+    for (const QString &suffix : {QStringLiteral("-error"), QStringLiteral("-warning"), QStringLiteral("-report")}) {
+        if (k.endsWith(suffix))
+            k.chop(suffix.size());
+    }
+    if (k.isEmpty() || k == QStringLiteral("none") || k == QStringLiteral("paused")
+        || k == QStringLiteral("moving-to-paused"))
+        return {};
+    if (k.contains(QStringLiteral("media-jam")))
+        return tr("Paper jam");
+    if (k.contains(QStringLiteral("media-empty")) || k.contains(QStringLiteral("media-needed")))
+        return tr("Out of paper");
+    if (k.contains(QStringLiteral("media-low")))
+        return tr("Paper low");
+    if (k.contains(QStringLiteral("toner-empty")) || k.contains(QStringLiteral("marker-supply-empty")))
+        return tr("Toner empty");
+    if (k.contains(QStringLiteral("toner-low")) || k.contains(QStringLiteral("marker-supply-low")))
+        return tr("Toner low");
+    if (k.contains(QStringLiteral("cover-open")) || k.contains(QStringLiteral("door-open"))
+        || k.contains(QStringLiteral("interlock-open")))
+        return tr("Cover open");
+    if (k.contains(QStringLiteral("output-area-full")) || k.contains(QStringLiteral("marker-waste-full")))
+        return tr("Output tray or waste bin full");
+    if (k.contains(QStringLiteral("offline")) || k.contains(QStringLiteral("connecting-to-device"))
+        || k.contains(QStringLiteral("cups-missing-filter")))
+        return tr("Printer unreachable or offline");
+    return {};
+}
+
+QString CupsPrinterService::inferFileType(const QString &title) {
+    const QString lower = title.trimmed().toLower();
+    if (lower.endsWith(QStringLiteral(".pdf")) || lower.contains(QStringLiteral("test page")))
+        return QStringLiteral("pdf");
+    if (lower.endsWith(QStringLiteral(".png")) || lower.endsWith(QStringLiteral(".jpg"))
+        || lower.endsWith(QStringLiteral(".jpeg")) || lower.endsWith(QStringLiteral(".webp"))
+        || lower.endsWith(QStringLiteral(".tif")) || lower.endsWith(QStringLiteral(".tiff")))
+        return QStringLiteral("image");
+    if (lower.endsWith(QStringLiteral(".txt")) || lower.endsWith(QStringLiteral(".md"))
+        || lower.endsWith(QStringLiteral(".log")) || lower.endsWith(QStringLiteral(".csv")))
+        return QStringLiteral("text");
+    return QStringLiteral("doc");
+}
+
+bool CupsPrinterService::isUsbPrinterConnected(const PrinterInfo &printer, const QList<DetectedDevice> &usbDevices) {
+    if (!printer.uri.startsWith(QStringLiteral("usb://"), Qt::CaseInsensitive))
+        return true;
+    for (const DetectedDevice &d : usbDevices) {
+        if (printer.uri.compare(d.uri, Qt::CaseInsensitive) == 0)
+            return true;
+        if (!d.serial.isEmpty()) {
+            const QString enc = QString::fromUtf8(QUrl::toPercentEncoding(d.serial));
+            if (printer.uri.contains(QStringLiteral("serial=") + d.serial, Qt::CaseInsensitive)
+                || printer.uri.contains(QStringLiteral("serial=") + enc, Qt::CaseInsensitive))
+                return true;
+        }
+    }
+    return false;
+}
+
+QString CupsPrinterService::deriveWebUrl(const PrinterInfo &printer) {
+    if (!printer.webUrl.isEmpty() && !printer.webUrl.startsWith(QStringLiteral("http://localhost:631")))
+        return printer.webUrl;
+    const QString host = extractNetworkHost(printer.uri, nullptr);
+    if (!host.isEmpty() && host != QStringLiteral("localhost") && host != QStringLiteral("127.0.0.1"))
+        return QStringLiteral("http://%1/").arg(host);
+    if (!printer.webUrl.isEmpty())
+        return printer.webUrl;
+    return QStringLiteral("http://localhost:631/printers/%1")
+        .arg(QString::fromUtf8(QUrl::toPercentEncoding(printer.name)));
+}
+
+void CupsPrinterService::applyIppPrinterAttributes(const QString &ipptoolOutput, PrinterInfo *printer) {
+    if (!printer || ipptoolOutput.isEmpty())
+        return;
+
+    static const QRegularExpression attrRe(QStringLiteral("^\\s*([a-z0-9-]+)\\s+\\([^)]+\\)\\s*=\\s*(.*)$"));
+
+    QStringList markerNames;
+    QStringList markerLevels;
+    QStringList markerColors;
+    QStringList markerTypes;
+    QString mediaReady;
+    QString mediaDefault;
+
+    for (const QString &line : ipptoolOutput.split(QLatin1Char('\n'))) {
+        const auto m = attrRe.match(line);
+        if (!m.hasMatch())
+            continue;
+        const QString key = m.captured(1).trimmed();
+        const QString val = m.captured(2).trimmed();
+
+        if (key == QStringLiteral("marker-names")) {
+            markerNames = val.split(QLatin1Char(','), Qt::SkipEmptyParts);
+        } else if (key == QStringLiteral("marker-levels")) {
+            markerLevels = val.split(QLatin1Char(','), Qt::SkipEmptyParts);
+        } else if (key == QStringLiteral("marker-colors")) {
+            markerColors = val.split(QLatin1Char(','), Qt::SkipEmptyParts);
+        } else if (key == QStringLiteral("marker-types")) {
+            markerTypes = val.split(QLatin1Char(','), Qt::SkipEmptyParts);
+        } else if (key == QStringLiteral("media-ready")) {
+            mediaReady = val;
+        } else if (key == QStringLiteral("media-default")) {
+            mediaDefault = val;
+        } else if (key == QStringLiteral("media-supported")) {
+            QStringList sizes;
+            for (const QString &tok : val.split(QLatin1Char(','), Qt::SkipEmptyParts)) {
+                const QString friendly = friendlyMediaName(tok);
+                if (!friendly.isEmpty() && friendly != QStringLiteral("Envelope") && !sizes.contains(friendly))
+                    sizes.append(friendly);
+            }
+            if (!sizes.isEmpty())
+                printer->options.supportedPaperSizes = sizes;
+        } else if (key == QStringLiteral("printer-make-and-model") && printer->model.isEmpty() && !val.isEmpty()) {
+            printer->model = val;
+        } else if (key == QStringLiteral("printer-more-info") && !val.isEmpty()
+                   && (val.startsWith(QStringLiteral("http://")) || val.startsWith(QStringLiteral("https://")))) {
+            printer->webUrl = val;
+        } else if (key == QStringLiteral("color-supported")) {
+            printer->options.supportsColor = (val.compare(QStringLiteral("true"), Qt::CaseInsensitive) == 0);
+        } else if (key == QStringLiteral("print-color-mode-default")) {
+            printer->options.colorMode = val.contains(QStringLiteral("mono"), Qt::CaseInsensitive)
+                                             ? QStringLiteral("mono")
+                                             : QStringLiteral("color");
+        } else if (key == QStringLiteral("sides-supported")) {
+            printer->options.supportsDuplex = val.contains(QStringLiteral("two-sided"), Qt::CaseInsensitive);
+        } else if (key == QStringLiteral("sides-default")) {
+            if (val.contains(QStringLiteral("short-edge"), Qt::CaseInsensitive))
+                printer->options.duplex = QStringLiteral("short-edge");
+            else if (val.contains(QStringLiteral("long-edge"), Qt::CaseInsensitive))
+                printer->options.duplex = QStringLiteral("long-edge");
+            else
+                printer->options.duplex = QStringLiteral("none");
+        } else if (key == QStringLiteral("print-quality-default")) {
+            if (val.contains(QStringLiteral("draft"), Qt::CaseInsensitive) || val == QStringLiteral("3"))
+                printer->options.quality = QStringLiteral("draft");
+            else if (val.contains(QStringLiteral("high"), Qt::CaseInsensitive) || val == QStringLiteral("5"))
+                printer->options.quality = QStringLiteral("high");
+            else
+                printer->options.quality = QStringLiteral("normal");
+        } else if (key == QStringLiteral("printer-state-reasons")) {
+            for (const QString &reason : val.split(QLatin1Char(','), Qt::SkipEmptyParts)) {
+                const QString r = reason.trimmed().toLower();
+                if (r.contains(QStringLiteral("sleeping")) && printer->state == QStringLiteral("idle"))
+                    printer->state = QStringLiteral("sleeping");
+                const QString friendly = friendlyStateReason(r);
+                if (!friendly.isEmpty()) {
+                    printer->stateReason = friendly;
+                    printer->hasAlert = true;
+                    if (r.contains(QStringLiteral("jam")) || r.contains(QStringLiteral("empty"))
+                        || r.contains(QStringLiteral("open"))) {
+                        if (printer->state != QStringLiteral("offline"))
+                            printer->state = QStringLiteral("error");
+                    }
+                    break;
+                }
+            }
+        } else if (key == QStringLiteral("printer-state-message") && !val.isEmpty() && printer->stateMessage.isEmpty()) {
+            printer->stateMessage = val;
+        }
+    }
+
+    // Prefer media-default when media-ready only has CUPS synthetic defaults, else take first friendly ready size.
+    const QString defaultFriendly = friendlyMediaName(mediaDefault);
+    if (!defaultFriendly.isEmpty()) {
+        printer->options.paperSize = defaultFriendly;
+        printer->loadedPaper = defaultFriendly;
+    }
+    if (!mediaReady.isEmpty() && printer->loadedPaper.isEmpty()) {
+        for (const QString &tok : mediaReady.split(QLatin1Char(','), Qt::SkipEmptyParts)) {
+            const QString friendly = friendlyMediaName(tok);
+            if (!friendly.isEmpty()) {
+                printer->loadedPaper = friendly;
+                break;
+            }
+        }
+    }
+
+    if (!markerNames.isEmpty() && !markerLevels.isEmpty()) {
+        QList<TonerSupply> supplies;
+        const qsizetype count = std::min(markerNames.size(), markerLevels.size());
+        for (qsizetype i = 0; i < count; ++i) {
+            bool ok = false;
+            int level = markerLevels[i].trimmed().toInt(&ok);
+            if (!ok || level < 0)
+                continue;
+            level = std::clamp(level, 0, 100);
+            TonerSupply s;
+            s.name = markerNames[i].trimmed().left(48);
+            const QString rawColor = i < markerColors.size() ? markerColors[i] : QString();
+            const QString rawType = i < markerTypes.size() ? markerTypes[i] : QString();
+            s.colorHex = sanitizeColorHex(rawColor, s.name);
+            s.type = normalizeSupplyType(rawType, s.name);
+            s.level = level;
+            s.isLow = (level <= 15);
+            supplies.append(s);
+        }
+        if (!supplies.isEmpty()) {
+            printer->supplies = supplies;
+            printer->suppliesUpdated = QDateTime::currentDateTime();
+        }
+    }
+}
+
+QList<PrintJob> CupsPrinterService::parseIppJobs(const QString &ipptoolOutput, const QString &printerName,
+                                                 bool completed) {
+    QList<PrintJob> jobs;
+    if (ipptoolOutput.isEmpty())
+        return jobs;
+
+    static const QRegularExpression attrRe(QStringLiteral("^\\s*([a-z0-9-]+)\\s+\\([^)]+\\)\\s*=\\s*(.*)$"));
+
+    PrintJob current;
+    bool inJob = false;
+    auto flush = [&]() {
+        if (!inJob || current.id.isEmpty())
+            return;
+        if (current.title.isEmpty())
+            current.title = current.id;
+        current.fileType = inferFileType(current.title);
+        current.completed = completed;
+        jobs.append(current);
+        current = PrintJob{};
+        inJob = false;
+    };
+
+    for (const QString &line : ipptoolOutput.split(QLatin1Char('\n'))) {
+        const auto m = attrRe.match(line);
+        if (!m.hasMatch())
+            continue;
+        const QString key = m.captured(1).trimmed();
+        const QString val = m.captured(2).trimmed();
+
+        if (key == QStringLiteral("job-id")) {
+            flush();
+            inJob = true;
+            current.printer = printerName;
+            current.id = QStringLiteral("%1-%2").arg(printerName, val);
+            current.state = completed ? QStringLiteral("completed") : QStringLiteral("waiting");
+        } else if (!inJob) {
+            continue;
+        } else if (key == QStringLiteral("job-name")) {
+            current.title = val.left(80);
+        } else if (key == QStringLiteral("job-originating-user-name")) {
+            current.owner = val;
+        } else if (key == QStringLiteral("job-k-octets")) {
+            current.sizeBytes = val.toLongLong() * 1024;
+        } else if (key == QStringLiteral("job-impressions-completed")) {
+            current.pagesCompleted = val.toInt();
+        } else if (key == QStringLiteral("job-impressions") || key == QStringLiteral("job-media-sheets")) {
+            if (current.totalPages <= 0)
+                current.totalPages = val.toInt();
+        } else if (key == QStringLiteral("job-state")) {
+            const QString s = val.toLower();
+            if (s.contains(QStringLiteral("processing")) || s == QStringLiteral("5"))
+                current.state = QStringLiteral("printing");
+            else if (s.contains(QStringLiteral("held")) || s == QStringLiteral("4"))
+                current.state = QStringLiteral("held");
+            else if (s.contains(QStringLiteral("pending")) || s == QStringLiteral("3"))
+                current.state = QStringLiteral("waiting");
+            else if (s.contains(QStringLiteral("canceled")) || s == QStringLiteral("7"))
+                current.state = QStringLiteral("cancelled");
+            else if (s.contains(QStringLiteral("aborted")) || s == QStringLiteral("8"))
+                current.state = QStringLiteral("aborted");
+            else if (s.contains(QStringLiteral("completed")) || s == QStringLiteral("9"))
+                current.state = QStringLiteral("completed");
+        } else if (key == QStringLiteral("time-at-completed") || key == QStringLiteral("time-at-creation")) {
+            bool ok = false;
+            const qint64 epoch = val.toLongLong(&ok);
+            if (ok && epoch > 0)
+                current.submitted = QDateTime::fromSecsSinceEpoch(epoch).toString(QStringLiteral("HH:mm"));
+        }
+    }
+    flush();
+
+    if (completed) {
+        std::reverse(jobs.begin(), jobs.end());
+        if (jobs.size() > 15)
+            jobs = jobs.mid(0, 15);
+    }
+    return jobs;
+}
+
+QByteArray CupsPrinterService::buildColorTestPostScript(const QString &printerName) {
+    QString safeName = printerName;
+    safeName.replace(QLatin1Char('('), QLatin1Char('['));
+    safeName.replace(QLatin1Char(')'), QLatin1Char(']'));
+    safeName.replace(QLatin1Char('\\'), QLatin1Char('/'));
+
+    QString ps = QStringLiteral(
+        "%!PS-Adobe-3.0\n"
+        "%%Title: Spool CMYK Color Calibration Page\n"
+        "%%BoundingBox: 0 0 595 842\n"
+        "%%Pages: 1\n"
+        "%%EndComments\n"
+        "%%Page: 1 1\n"
+        "/Helvetica-Bold findfont 22 scalefont setfont\n"
+        "54 776 moveto (Spool CMYK Color Test Page) show\n"
+        "/Helvetica findfont 11 scalefont setfont\n"
+        "54 756 moveto (Printer: ")
+        + safeName
+        + QStringLiteral(
+            ") show\n"
+            "0.8 setlinewidth 54 744 moveto 541 744 lineto stroke\n"
+            "/drawramp {\n"
+            "  /label exch def /y exch def /k exch def /yel exch def /mag exch def /cya exch def\n"
+            "  0 0 0 1 setcmykcolor\n"
+            "  /Helvetica-Bold findfont 11 scalefont setfont\n"
+            "  54 y 14 add moveto label show\n"
+            "  0 1 9 {\n"
+            "    /i exch def\n"
+            "    /f i 1 add 10 div def\n"
+            "    cya f mul mag f mul yel f mul k f mul setcmykcolor\n"
+            "    130 i 41 mul add y 38 36 rectfill\n"
+            "    0 0 0 0.35 setcmykcolor\n"
+            "    130 i 41 mul add y 38 36 rectstroke\n"
+            "  } for\n"
+            "} def\n"
+            "1 0 0 0 676 (Cyan) drawramp\n"
+            "0 1 0 0 624 (Magenta) drawramp\n"
+            "0 0 1 0 572 (Yellow) drawramp\n"
+            "0 0 0 1 520 (Black) drawramp\n"
+            "1 1 0 0 448 (Blue C+M) drawramp\n"
+            "0 1 1 0 396 (Red M+Y) drawramp\n"
+            "1 0 1 0 344 (Green C+Y) drawramp\n"
+            "% Registration crosshairs\n"
+            "0 0 0 1 setcmykcolor 0.5 setlinewidth\n"
+            "[ [100 240] [297 240] [495 240] ] {\n"
+            "  aload pop /cy exch def /cx exch def\n"
+            "  newpath cx cy 24 0 360 arc stroke\n"
+            "  cx 32 sub cy moveto cx 32 add cy lineto stroke\n"
+            "  cx cy 32 sub moveto cx cy 32 add lineto stroke\n"
+            "} forall\n"
+            "/Helvetica findfont 9 scalefont setfont\n"
+            "54 140 moveto (Check each 10% to 100% step for smooth density, streaks, or color misalignment.) show\n"
+            "showpage\n"
+            "%%EOF\n");
+    return ps.toUtf8();
 }
 
 QList<PrinterInfo> CupsPrinterService::parseLpstatStatus(const QString &output, const QString &ppdDir) {
@@ -277,6 +751,12 @@ QList<PrinterInfo> CupsPrinterService::parseLpstatStatus(const QString &output, 
         info.isDefault = (!defaultPrinter.isEmpty() && info.name == defaultPrinter);
         if (!ppdDir.isEmpty())
             info.model = readPpdNickName(ppdDir + QLatin1Char('/') + info.name + QStringLiteral(".ppd"));
+        const QString lowerMsg = info.stateMessage.toLower();
+        if (lowerMsg.contains(QStringLiteral("unplugged")) || lowerMsg.contains(QStringLiteral("turned off"))) {
+            info.stateReason = info.stateMessage;
+            info.hasAlert = true;
+        }
+        info.webUrl = deriveWebUrl(info);
         result.append(info);
     }
     return result;
@@ -293,9 +773,11 @@ QList<PrintJob> CupsPrinterService::parseLpstatJobs(const QString &output) {
         job.id = m.captured(1);
         const qsizetype dash = job.id.lastIndexOf(QLatin1Char('-'));
         job.printer = dash > 0 ? job.id.left(dash) : job.id;
+        job.title = job.id;
         job.owner = m.captured(2);
         job.sizeBytes = m.captured(3).toLongLong();
         job.submitted = m.captured(4).trimmed();
+        job.fileType = QStringLiteral("doc");
         jobs.append(job);
     }
     return jobs;
@@ -347,7 +829,6 @@ QList<DetectedDevice> CupsPrinterService::scanUsbPrinters(const QString &sysfsUs
 
     const QStringList entries = root.entryList(QDir::Dirs | QDir::NoDotAndDotDot, QDir::Name);
     for (const QString &entry : entries) {
-        // Interface directories contain ':'; we inspect parent device nodes.
         if (entry.contains(QLatin1Char(':')))
             continue;
         const QString devDir = root.filePath(entry);
@@ -428,7 +909,6 @@ QList<DriverInfo> CupsPrinterService::rankDrivers(const QList<DriverInfo> &drive
             if (tok.size() >= 2 && hay.contains(tok))
                 score += (tok.size() >= 4 ? 35 : 15);
         }
-        // Prefer standard general-purpose drivers ahead of niche label/dot-matrix ones.
         if (drv.ppd == QStringLiteral("everywhere"))
             score += 24;
         else if (drv.ppd.contains(QStringLiteral("generpcl")) || drv.ppd.contains(QStringLiteral("pxlcolor")))
@@ -456,6 +936,141 @@ QList<DriverInfo> CupsPrinterService::rankDrivers(const QList<DriverInfo> &drive
     return result;
 }
 
+void CupsPrinterService::probeNetworkReachability(const QString &host, int port,
+                                                  std::function<void(bool reachable)> done) {
+    auto *sock = new QTcpSocket(this);
+    auto *timer = new QTimer(sock);
+    timer->setSingleShot(true);
+    auto finished = std::make_shared<bool>(false);
+
+    auto finish = [sock, timer, finished, done](bool ok) {
+        if (*finished)
+            return;
+        *finished = true;
+        timer->stop();
+        sock->abort();
+        sock->deleteLater();
+        done(ok);
+    };
+
+    connect(timer, &QTimer::timeout, this, [finish]() { finish(false); });
+    connect(sock, &QTcpSocket::connected, this, [finish]() { finish(true); });
+    connect(sock, &QTcpSocket::errorOccurred, this, [finish](QAbstractSocket::SocketError) { finish(false); });
+
+    timer->start(1800);
+    sock->connectToHost(host, static_cast<quint16>(port));
+}
+
+void CupsPrinterService::enrichPrinterAsync(PrinterInfo *printer, std::function<void()> done) {
+    const QString ipptool = QStandardPaths::findExecutable(QStringLiteral("ipptool"));
+    const QString attrTest = QStringLiteral("/usr/share/cups/ipptool/get-printer-attributes.test");
+    const bool canIpp = !ipptool.isEmpty() && QFileInfo::exists(attrTest);
+
+    int port = 631;
+    const QString netHost = extractNetworkHost(printer->uri, &port);
+    const bool isNetwork = !netHost.isEmpty() && netHost != QStringLiteral("localhost")
+                        && netHost != QStringLiteral("127.0.0.1");
+
+    auto remaining = std::make_shared<int>(1);
+    auto stepDone = [remaining, done]() {
+        if (--(*remaining) == 0)
+            done();
+    };
+
+    if (canIpp) {
+        (*remaining)++;
+        const QString cupsUri = QStringLiteral("ipp://localhost/printers/%1")
+                                    .arg(QString::fromUtf8(QUrl::toPercentEncoding(printer->name)));
+        runProcessAsync(this, ipptool, {QStringLiteral("-tv"), cupsUri, attrTest}, {},
+                        [this, printer, isNetwork, netHost, ipptool, attrTest, stepDone](
+                            int code, QProcess::ExitStatus status, const QString &out, const QString &,
+                            QProcess::ProcessError, bool started) {
+                            if (started && status == QProcess::NormalExit && code == 0)
+                                applyIppPrinterAttributes(out, printer);
+
+                            // For network printers, query the printer directly (or via SNMP) for live toner levels.
+                            if (isNetwork && printer->supplies.isEmpty()) {
+                                const bool directIpp = printer->uri.startsWith(QStringLiteral("ipp://"))
+                                                    || printer->uri.startsWith(QStringLiteral("ipps://"));
+                                if (directIpp) {
+                                    runProcessAsync(
+                                        this, ipptool, {QStringLiteral("-T"), QStringLiteral("2"), QStringLiteral("-tv"),
+                                                        printer->uri, attrTest},
+                                        {},
+                                        [this, printer, netHost, stepDone](int c2, QProcess::ExitStatus s2,
+                                                                           const QString &o2, const QString &,
+                                                                           QProcess::ProcessError, bool st2) {
+                                            if (st2 && s2 == QProcess::NormalExit && c2 == 0)
+                                                applyIppPrinterAttributes(o2, printer);
+                                            if (printer->supplies.isEmpty()) {
+                                                m_snmp->queryPrinterSupplies(
+                                                    netHost, [printer, stepDone](const QList<SnmpSupplyReading> &readings) {
+                                                        for (const SnmpSupplyReading &r : readings) {
+                                                            const int pct =
+                                                                r.maxCapacity > 0
+                                                                    ? std::clamp((r.level * 100) / r.maxCapacity, 0, 100)
+                                                                    : std::clamp(r.level, 0, 100);
+                                                            TonerSupply ts;
+                                                            ts.name = r.description.left(48);
+                                                            ts.colorHex = SnmpClient::inferColorHexFromName(ts.name);
+                                                            ts.type = SnmpClient::inferSupplyTypeFromName(ts.name);
+                                                            ts.level = pct;
+                                                            ts.isLow = (pct <= 15);
+                                                            printer->supplies.append(ts);
+                                                        }
+                                                        if (!printer->supplies.isEmpty())
+                                                            printer->suppliesUpdated = QDateTime::currentDateTime();
+                                                        stepDone();
+                                                    });
+                                            } else {
+                                                stepDone();
+                                            }
+                                        },
+                                        3000);
+                                    return;
+                                }
+                                m_snmp->queryPrinterSupplies(
+                                    netHost, [printer, stepDone](const QList<SnmpSupplyReading> &readings) {
+                                        for (const SnmpSupplyReading &r : readings) {
+                                            const int pct =
+                                                r.maxCapacity > 0
+                                                    ? std::clamp((r.level * 100) / r.maxCapacity, 0, 100)
+                                                    : std::clamp(r.level, 0, 100);
+                                            TonerSupply ts;
+                                            ts.name = r.description.left(48);
+                                            ts.colorHex = SnmpClient::inferColorHexFromName(ts.name);
+                                            ts.type = SnmpClient::inferSupplyTypeFromName(ts.name);
+                                            ts.level = pct;
+                                            ts.isLow = (pct <= 15);
+                                            printer->supplies.append(ts);
+                                        }
+                                        if (!printer->supplies.isEmpty())
+                                            printer->suppliesUpdated = QDateTime::currentDateTime();
+                                        stepDone();
+                                    });
+                                return;
+                            }
+                            stepDone();
+                        },
+                        5000);
+    }
+
+    if (isNetwork) {
+        (*remaining)++;
+        probeNetworkReachability(netHost, port, [printer, stepDone](bool reachable) {
+            if (!reachable) {
+                printer->state = QStringLiteral("offline");
+                printer->hasAlert = true;
+                if (printer->stateReason.isEmpty())
+                    printer->stateReason = tr("Printer unreachable or offline");
+            }
+            stepDone();
+        });
+    }
+
+    stepDone();
+}
+
 void CupsPrinterService::fetchSnapshot(SnapshotCallback callback) {
     auto state = std::make_shared<Snapshot>();
     state->detectedDevices = scanUsbPrinters(m_sysfsUsbPath);
@@ -469,46 +1084,122 @@ void CupsPrinterService::fetchSnapshot(SnapshotCallback callback) {
     }
 
     auto remaining = std::make_shared<int>(2);
-    auto finishOne = [this, state, remaining, callback] {
+    auto afterBasic = [this, state, remaining, callback] {
         if (--(*remaining) != 0)
             return;
 
-        // /etc/cups/ppd/*.ppd is typically 0640 root:cups; query CUPS via
-        // lpoptions for any printer whose driver model was not readable directly.
-        const QString lpoptions = QStandardPaths::findExecutable(QStringLiteral("lpoptions"));
-        QList<int> missingModels;
-        if (!lpoptions.isEmpty() && state->cupsAvailable) {
-            for (int i = 0; i < state->printers.size(); ++i) {
-                if (state->printers[i].model.isEmpty())
-                    missingModels.append(i);
-            }
-        }
-        if (missingModels.isEmpty()) {
+        if (!state->cupsAvailable || state->printers.isEmpty()) {
             callback(*state);
             return;
         }
 
-        auto optRemaining = std::make_shared<int>(missingModels.size());
-        for (int idx : missingModels) {
-            const QString name = state->printers[idx].name;
-            runProcessAsync(this, lpoptions, {QStringLiteral("-p"), name}, {},
-                            [state, idx, optRemaining, callback](int code, QProcess::ExitStatus status,
-                                                                 const QString &out, const QString &,
-                                                                 QProcess::ProcessError, bool started) {
-                                if (started && status == QProcess::NormalExit && code == 0) {
-                                    const QString model = parseLpoptionsModel(out);
-                                    if (!model.isEmpty())
-                                        state->printers[idx].model = model;
-                                }
-                                if (--(*optRemaining) == 0)
-                                    callback(*state);
-                            });
+        // Fast USB unplug detection against live sysfs devices.
+        for (PrinterInfo &p : state->printers) {
+            if (p.uri.startsWith(QStringLiteral("usb://"), Qt::CaseInsensitive)
+                && !isUsbPrinterConnected(p, state->detectedDevices)) {
+                p.state = QStringLiteral("offline");
+                p.hasAlert = true;
+                if (p.stateReason.isEmpty())
+                    p.stateReason = tr("Unplugged or turned off");
+            }
+            p.webUrl = deriveWebUrl(p);
         }
+
+        const QString ipptool = QStandardPaths::findExecutable(QStringLiteral("ipptool"));
+        const QString jobsTest = QStringLiteral("/usr/share/cups/ipptool/get-jobs.test");
+        const QString completedTest = QStringLiteral("/usr/share/cups/ipptool/get-completed-jobs.test");
+        const QString lpoptions = QStandardPaths::findExecutable(QStringLiteral("lpoptions"));
+
+        auto enrichLeft = std::make_shared<int>(1);
+        auto finishAll = [state, enrichLeft, callback]() {
+            if (--(*enrichLeft) == 0)
+                callback(*state);
+        };
+
+        // Discover network eSCL scanners and match them to printers by host.
+        (*enrichLeft)++;
+        m_scanner->discoverScanners([state, finishAll](const QList<EsclScannerEndpoint> &scanners) {
+            for (PrinterInfo &p : state->printers) {
+                const QString host = extractNetworkHost(p.uri, nullptr).toLower();
+                for (const EsclScannerEndpoint &sc : scanners) {
+                    if ((!host.isEmpty() && sc.hostName.toLower() == host)
+                        || sc.displayName.contains(p.name, Qt::CaseInsensitive)) {
+                        p.scanner = sc;
+                        break;
+                    }
+                }
+            }
+            finishAll();
+        });
+
+        for (int i = 0; i < state->printers.size(); ++i) {
+            (*enrichLeft)++;
+            enrichPrinterAsync(&state->printers[i], [state, i, lpoptions, finishAll, this]() {
+                if (state->printers[i].model.isEmpty() && !lpoptions.isEmpty()) {
+                    const QString name = state->printers[i].name;
+                    runProcessAsync(
+                        this, lpoptions, {QStringLiteral("-p"), name}, {},
+                        [state, i, finishAll](int code, QProcess::ExitStatus status, const QString &out,
+                                              const QString &, QProcess::ProcessError, bool started) {
+                            if (started && status == QProcess::NormalExit && code == 0) {
+                                const QString model = parseLpoptionsModel(out);
+                                if (!model.isEmpty())
+                                    state->printers[i].model = model;
+                            }
+                            finishAll();
+                        },
+                        4000);
+                } else {
+                    finishAll();
+                }
+            });
+
+            // Fetch rich active & completed jobs with real document names and page progress via ipptool.
+            if (!ipptool.isEmpty() && QFileInfo::exists(jobsTest)) {
+                const QString printerName = state->printers[i].name;
+                const QString cupsUri = QStringLiteral("ipp://localhost/printers/%1")
+                                            .arg(QString::fromUtf8(QUrl::toPercentEncoding(printerName)));
+                (*enrichLeft)++;
+                runProcessAsync(
+                    this, ipptool, {QStringLiteral("-tv"), cupsUri, jobsTest}, {},
+                    [state, printerName, finishAll](int code, QProcess::ExitStatus status, const QString &out,
+                                                    const QString &, QProcess::ProcessError, bool started) {
+                        if (started && status == QProcess::NormalExit && code == 0) {
+                            const QList<PrintJob> rich = parseIppJobs(out, printerName, false);
+                            if (!rich.isEmpty()) {
+                                state->jobs.removeIf([&](const PrintJob &j) { return j.printer == printerName; });
+                                state->jobs.append(rich);
+                            }
+                        }
+                        finishAll();
+                    },
+                    4000);
+            }
+
+            if (!ipptool.isEmpty() && QFileInfo::exists(completedTest)) {
+                const QString printerName = state->printers[i].name;
+                const QString cupsUri = QStringLiteral("ipp://localhost/printers/%1")
+                                            .arg(QString::fromUtf8(QUrl::toPercentEncoding(printerName)));
+                (*enrichLeft)++;
+                runProcessAsync(
+                    this, ipptool, {QStringLiteral("-tv"), cupsUri, completedTest}, {},
+                    [state, printerName, finishAll](int code, QProcess::ExitStatus status, const QString &out,
+                                                    const QString &, QProcess::ProcessError, bool started) {
+                        if (started && status == QProcess::NormalExit && code == 0) {
+                            state->completedJobs.append(parseIppJobs(out, printerName, true));
+                        }
+                        finishAll();
+                    },
+                    4000);
+            }
+        }
+
+        finishAll();
     };
 
     runProcessAsync(this, lpstat, {QStringLiteral("-p"), QStringLiteral("-d"), QStringLiteral("-v")}, {},
-                    [this, state, finishOne](int code, QProcess::ExitStatus, const QString &out, const QString &err,
-                                             QProcess::ProcessError, bool started) {
+                    [this, state, afterBasic](int code, QProcess::ExitStatus, const QString &out, const QString &err,
+                                              QProcess::ProcessError, bool started) {
                         if (!started) {
                             state->cupsAvailable = false;
                             state->cupsError = err;
@@ -518,15 +1209,15 @@ void CupsPrinterService::fetchSnapshot(SnapshotCallback callback) {
                         } else {
                             state->printers = parseLpstatStatus(out, m_ppdDir);
                         }
-                        finishOne();
+                        afterBasic();
                     });
 
     runProcessAsync(this, lpstat, {QStringLiteral("-W"), QStringLiteral("not-completed"), QStringLiteral("-o")}, {},
-                    [state, finishOne](int, QProcess::ExitStatus, const QString &out, const QString &,
-                                       QProcess::ProcessError, bool started) {
+                    [state, afterBasic](int, QProcess::ExitStatus, const QString &out, const QString &,
+                                        QProcess::ProcessError, bool started) {
                         if (started)
                             state->jobs = parseLpstatJobs(out);
-                        finishOne();
+                        afterBasic();
                     });
 }
 
@@ -540,7 +1231,8 @@ void CupsPrinterService::fetchDrivers(DriversCallback callback) {
                     [callback](int code, QProcess::ExitStatus status, const QString &out, const QString &err,
                                QProcess::ProcessError, bool started) {
                         if (!started || status != QProcess::NormalExit || code != 0) {
-                            callback(false, {}, err.trimmed().isEmpty() ? tr("Could not list CUPS drivers.") : err.trimmed());
+                            callback(false, {},
+                                     err.trimmed().isEmpty() ? tr("Could not list CUPS drivers.") : err.trimmed());
                             return;
                         }
                         callback(true, parseLpinfoDrivers(out), {});
@@ -569,21 +1261,22 @@ void CupsPrinterService::scanNetworkAndCupsDevices(DevicesCallback callback) {
                             }
                             callback(true, combined, {});
                         } else {
-                            // Still return USB devices even if network discovery fails.
                             callback(true, combined, err.trimmed());
                         }
                     });
 }
 
-void CupsPrinterService::callCupsPkHelper(const QString &method, const QVariantList &args,
-                                          std::function<void(bool serviceAvailable, bool ok, const QString &error)> callback) {
+void CupsPrinterService::callCupsPkHelper(
+    const QString &method, const QVariantList &args,
+    std::function<void(bool serviceAvailable, bool ok, const QString &error)> callback) {
     QDBusConnection bus = QDBusConnection::systemBus();
     if (!bus.isConnected()) {
         callback(false, false, tr("Could not connect to the system D-Bus."));
         return;
     }
 
-    QDBusMessage msg = QDBusMessage::createMethodCall(kCupsHelperService, kCupsHelperPath, kCupsHelperInterface, method);
+    QDBusMessage msg =
+        QDBusMessage::createMethodCall(kCupsHelperService, kCupsHelperPath, kCupsHelperInterface, method);
     msg.setArguments(args);
 
     auto *watcher = new QDBusPendingCallWatcher(bus.asyncCall(msg, 60000), this);
@@ -612,16 +1305,18 @@ void CupsPrinterService::runPkexecLpadmin(const QStringList &args, ActionCallbac
     }
     QStringList fullArgs{lpadmin};
     fullArgs.append(args);
-    runProcessAsync(this, pkexec, fullArgs, {},
-                    [callback](int code, QProcess::ExitStatus status, const QString &, const QString &err,
-                               QProcess::ProcessError, bool started) {
-                        if (!started || status != QProcess::NormalExit || code != 0) {
-                            const QString msg = err.trimmed();
-                            callback(false, msg.isEmpty() ? tr("Administrator authorization was cancelled or failed.") : msg);
-                            return;
-                        }
-                        callback(true, {});
-                    });
+    runProcessAsync(
+        this, pkexec, fullArgs, {},
+        [callback](int code, QProcess::ExitStatus status, const QString &, const QString &err,
+                   QProcess::ProcessError, bool started) {
+            if (!started || status != QProcess::NormalExit || code != 0) {
+                const QString msg = err.trimmed();
+                callback(false, msg.isEmpty() ? tr("Administrator authorization was cancelled or failed.") : msg);
+                return;
+            }
+            callback(true, {});
+        },
+        60000);
 }
 
 void CupsPrinterService::addPrinter(const QString &name, const QString &uri, const QString &driverPpd,
@@ -633,46 +1328,46 @@ void CupsPrinterService::addPrinter(const QString &name, const QString &uri, con
     const QString ppdArg = useFile ? localPpdPath.trimmed() : driverPpd.trimmed();
     const QString desc = description.trimmed().isEmpty() ? name : description.trimmed();
 
-    callCupsPkHelper(method, {name, uri, ppdArg, desc, QString()},
-                     [this, locker, name, uri, ppdArg, useFile, desc, makeDefault, callback](bool available, bool ok,
-                                                                                             const QString &err) {
-                         if (!available) {
-                             QStringList args{QStringLiteral("-p"), name, QStringLiteral("-v"), uri,
-                                              useFile ? QStringLiteral("-P") : QStringLiteral("-m"), ppdArg,
-                                              QStringLiteral("-D"), desc, QStringLiteral("-E")};
-                             runPkexecLpadmin(args, [this, locker, name, makeDefault, callback](bool pOk, const QString &pErr) {
-                                 if (!pOk || !makeDefault) {
-                                     callback(pOk, pErr);
-                                     return;
-                                 }
-                                 runPkexecLpadmin({QStringLiteral("-d"), name},
-                                                  [locker, callback](bool dOk, const QString &dErr) { callback(dOk, dErr); });
-                             });
-                             return;
-                         }
-                         if (!ok) {
-                             callback(false, err);
-                             return;
-                         }
+    callCupsPkHelper(
+        method, {name, uri, ppdArg, desc, QString()},
+        [this, locker, name, uri, ppdArg, useFile, desc, makeDefault, callback](bool available, bool ok,
+                                                                                const QString &err) {
+            if (!available) {
+                QStringList args{QStringLiteral("-p"), name, QStringLiteral("-v"), uri,
+                                 useFile ? QStringLiteral("-P") : QStringLiteral("-m"), ppdArg,
+                                 QStringLiteral("-D"), desc, QStringLiteral("-E")};
+                runPkexecLpadmin(args, [this, locker, name, makeDefault, callback](bool pOk, const QString &pErr) {
+                    if (!pOk || !makeDefault) {
+                        callback(pOk, pErr);
+                        return;
+                    }
+                    runPkexecLpadmin({QStringLiteral("-d"), name},
+                                     [locker, callback](bool dOk, const QString &dErr) { callback(dOk, dErr); });
+                });
+                return;
+            }
+            if (!ok) {
+                callback(false, err);
+                return;
+            }
 
-                         // Newly created CUPS queues start disabled and rejecting jobs until explicitly enabled.
-                         callCupsPkHelper(QStringLiteral("PrinterSetEnabled"), {name, true},
-                                          [this, locker, name, makeDefault, callback](bool, bool, const QString &) {
-                                              callCupsPkHelper(
-                                                  QStringLiteral("PrinterSetAcceptJobs"), {name, true, QString()},
-                                                  [this, locker, name, makeDefault, callback](bool, bool, const QString &) {
-                                                      if (!makeDefault) {
-                                                          callback(true, {});
-                                                          return;
-                                                      }
-                                                      callCupsPkHelper(
-                                                          QStringLiteral("PrinterSetDefault"), {name},
-                                                          [locker, callback](bool, bool dOk, const QString &dErr) {
-                                                              callback(dOk, dErr);
-                                                          });
-                                                  });
-                                          });
-                     });
+            callCupsPkHelper(QStringLiteral("PrinterSetEnabled"), {name, true},
+                             [this, locker, name, makeDefault, callback](bool, bool, const QString &) {
+                                 callCupsPkHelper(
+                                     QStringLiteral("PrinterSetAcceptJobs"), {name, true, QString()},
+                                     [this, locker, name, makeDefault, callback](bool, bool, const QString &) {
+                                         if (!makeDefault) {
+                                             callback(true, {});
+                                             return;
+                                         }
+                                         callCupsPkHelper(
+                                             QStringLiteral("PrinterSetDefault"), {name},
+                                             [locker, callback](bool, bool dOk, const QString &dErr) {
+                                                 callback(dOk, dErr);
+                                             });
+                                     });
+                             });
+        });
 }
 
 void CupsPrinterService::removePrinter(const QString &name, ActionCallback callback) {
@@ -703,27 +1398,28 @@ void CupsPrinterService::setDefaultPrinter(const QString &name, ActionCallback c
 
 void CupsPrinterService::setPrinterEnabled(const QString &name, bool enabled, ActionCallback callback) {
     auto locker = std::make_shared<QEventLoopLocker>();
-    callCupsPkHelper(QStringLiteral("PrinterSetEnabled"), {name, enabled},
-                     [this, locker, name, enabled, callback](bool available, bool ok, const QString &err) {
-                         if (!available) {
-                             const QString tool =
-                                 QStandardPaths::findExecutable(enabled ? QStringLiteral("cupsenable")
-                                                                        : QStringLiteral("cupsdisable"));
-                             const QString pkexec = QStandardPaths::findExecutable(QStringLiteral("pkexec"));
-                             if (tool.isEmpty() || pkexec.isEmpty()) {
-                                 callback(false, err);
-                                 return;
-                             }
-                             runProcessAsync(this, pkexec, {tool, name}, {},
-                                             [locker, callback](int code, QProcess::ExitStatus status, const QString &,
-                                                                const QString &pErr, QProcess::ProcessError, bool started) {
-                                                 callback(started && status == QProcess::NormalExit && code == 0,
-                                                          pErr.trimmed());
-                                             });
-                             return;
-                         }
-                         callback(ok, err);
-                     });
+    callCupsPkHelper(
+        QStringLiteral("PrinterSetEnabled"), {name, enabled},
+        [this, locker, name, enabled, callback](bool available, bool ok, const QString &err) {
+            if (!available) {
+                const QString tool = QStandardPaths::findExecutable(enabled ? QStringLiteral("cupsenable")
+                                                                            : QStringLiteral("cupsdisable"));
+                const QString pkexec = QStandardPaths::findExecutable(QStringLiteral("pkexec"));
+                if (tool.isEmpty() || pkexec.isEmpty()) {
+                    callback(false, err);
+                    return;
+                }
+                runProcessAsync(
+                    this, pkexec, {tool, name}, {},
+                    [locker, callback](int code, QProcess::ExitStatus status, const QString &, const QString &pErr,
+                                       QProcess::ProcessError, bool started) {
+                        callback(started && status == QProcess::NormalExit && code == 0, pErr.trimmed());
+                    },
+                    60000);
+                return;
+            }
+            callback(ok, err);
+        });
 }
 
 void CupsPrinterService::printTestPage(const QString &name, ActionCallback callback) {
@@ -761,6 +1457,77 @@ void CupsPrinterService::printTestPage(const QString &name, ActionCallback callb
                     });
 }
 
+void CupsPrinterService::printColorTestPage(const QString &name, ActionCallback callback) {
+    auto locker = std::make_shared<QEventLoopLocker>();
+    const QString lp = QStandardPaths::findExecutable(QStringLiteral("lp"));
+    if (lp.isEmpty()) {
+        callback(false, tr("The lp printing tool is not installed."));
+        return;
+    }
+
+    const QStringList args{QStringLiteral("-d"), name, QStringLiteral("-t"), QStringLiteral("Spool CMYK Color Test"),
+                           QStringLiteral("-o"), QStringLiteral("print-color-mode=color")};
+    runProcessAsync(this, lp, args, buildColorTestPostScript(name),
+                    [locker, callback](int code, QProcess::ExitStatus status, const QString &, const QString &err,
+                                       QProcess::ProcessError, bool started) {
+                        if (!started || status != QProcess::NormalExit || code != 0) {
+                            callback(false, err.trimmed().isEmpty() ? tr("Could not submit the color test page.")
+                                                                    : err.trimmed());
+                            return;
+                        }
+                        callback(true, {});
+                    });
+}
+
+void CupsPrinterService::printFile(const PrintFileRequest &request, ActionCallback callback) {
+    auto locker = std::make_shared<QEventLoopLocker>();
+    const QString lp = QStandardPaths::findExecutable(QStringLiteral("lp"));
+    if (lp.isEmpty()) {
+        callback(false, tr("The lp printing tool is not installed."));
+        return;
+    }
+    if (!QFileInfo::exists(request.filePath)) {
+        callback(false, tr("The selected file could not be found."));
+        return;
+    }
+
+    QStringList args{QStringLiteral("-d"), request.printerName,
+                     QStringLiteral("-n"), QString::number(std::clamp(request.copies, 1, 99)),
+                     QStringLiteral("-t"), QFileInfo(request.filePath).fileName()};
+
+    if (request.colorMode == QStringLiteral("mono")) {
+        args << QStringLiteral("-o") << QStringLiteral("print-color-mode=monochrome");
+    } else {
+        args << QStringLiteral("-o") << QStringLiteral("print-color-mode=color");
+    }
+
+    if (request.duplex == QStringLiteral("long-edge"))
+        args << QStringLiteral("-o") << QStringLiteral("sides=two-sided-long-edge");
+    else if (request.duplex == QStringLiteral("short-edge"))
+        args << QStringLiteral("-o") << QStringLiteral("sides=two-sided-short-edge");
+    else
+        args << QStringLiteral("-o") << QStringLiteral("sides=one-sided");
+
+    if (!request.paperSize.isEmpty())
+        args << QStringLiteral("-o") << (QStringLiteral("media=") + normalizePaperKeywordToCupsOption(request.paperSize));
+
+    if (!request.pageRange.trimmed().isEmpty())
+        args << QStringLiteral("-P") << request.pageRange.trimmed();
+
+    args << QStringLiteral("--") << request.filePath;
+
+    runProcessAsync(this, lp, args, {},
+                    [locker, callback](int code, QProcess::ExitStatus status, const QString &, const QString &err,
+                                       QProcess::ProcessError, bool started) {
+                        if (!started || status != QProcess::NormalExit || code != 0) {
+                            callback(false, err.trimmed().isEmpty() ? tr("Could not submit the file to print.")
+                                                                    : err.trimmed());
+                            return;
+                        }
+                        callback(true, {});
+                    });
+}
+
 void CupsPrinterService::cancelJob(const QString &jobId, ActionCallback callback) {
     auto locker = std::make_shared<QEventLoopLocker>();
     const QString cancel = QStandardPaths::findExecutable(QStringLiteral("cancel"));
@@ -772,35 +1539,223 @@ void CupsPrinterService::cancelJob(const QString &jobId, ActionCallback callback
                     [locker, callback](int code, QProcess::ExitStatus status, const QString &, const QString &err,
                                        QProcess::ProcessError, bool started) {
                         if (!started || status != QProcess::NormalExit || code != 0) {
-                            callback(false, err.trimmed().isEmpty() ? tr("Could not cancel the print job.") : err.trimmed());
+                            callback(false,
+                                     err.trimmed().isEmpty() ? tr("Could not cancel the print job.") : err.trimmed());
                             return;
                         }
                         callback(true, {});
                     });
 }
 
-// --- DemoPrinterService (made-up data for screenshots, activated via SPOOL_DEMO=1) ---
+void CupsPrinterService::cancelAllJobs(const QString &printerName, ActionCallback callback) {
+    auto locker = std::make_shared<QEventLoopLocker>();
+    const QString cancel = QStandardPaths::findExecutable(QStringLiteral("cancel"));
+    if (cancel.isEmpty()) {
+        callback(false, tr("The cancel printing tool is not installed."));
+        return;
+    }
+    runProcessAsync(this, cancel, {QStringLiteral("-a"), printerName}, {},
+                    [locker, callback](int code, QProcess::ExitStatus status, const QString &, const QString &err,
+                                       QProcess::ProcessError, bool started) {
+                        if (!started || status != QProcess::NormalExit || code != 0) {
+                            callback(false,
+                                     err.trimmed().isEmpty() ? tr("Could not cancel print jobs.") : err.trimmed());
+                            return;
+                        }
+                        callback(true, {});
+                    });
+}
+
+void CupsPrinterService::holdJob(const QString &jobId, ActionCallback callback) {
+    auto locker = std::make_shared<QEventLoopLocker>();
+    const QString lp = QStandardPaths::findExecutable(QStringLiteral("lp"));
+    if (lp.isEmpty()) {
+        callback(false, tr("The lp printing tool is not installed."));
+        return;
+    }
+    runProcessAsync(this, lp, {QStringLiteral("-i"), numericJobId(jobId), QStringLiteral("-H"), QStringLiteral("hold")},
+                    {},
+                    [locker, callback](int code, QProcess::ExitStatus status, const QString &, const QString &err,
+                                       QProcess::ProcessError, bool started) {
+                        if (!started || status != QProcess::NormalExit || code != 0) {
+                            callback(false, err.trimmed().isEmpty() ? tr("Could not hold the print job.") : err.trimmed());
+                            return;
+                        }
+                        callback(true, {});
+                    });
+}
+
+void CupsPrinterService::releaseJob(const QString &jobId, ActionCallback callback) {
+    auto locker = std::make_shared<QEventLoopLocker>();
+    const QString lp = QStandardPaths::findExecutable(QStringLiteral("lp"));
+    if (lp.isEmpty()) {
+        callback(false, tr("The lp printing tool is not installed."));
+        return;
+    }
+    runProcessAsync(
+        this, lp, {QStringLiteral("-i"), numericJobId(jobId), QStringLiteral("-H"), QStringLiteral("resume")}, {},
+        [locker, callback](int code, QProcess::ExitStatus status, const QString &, const QString &err,
+                           QProcess::ProcessError, bool started) {
+            if (!started || status != QProcess::NormalExit || code != 0) {
+                callback(false, err.trimmed().isEmpty() ? tr("Could not resume the print job.") : err.trimmed());
+                return;
+            }
+            callback(true, {});
+        });
+}
+
+void CupsPrinterService::reprintJob(const QString &jobId, ActionCallback callback) {
+    auto locker = std::make_shared<QEventLoopLocker>();
+    const QString lp = QStandardPaths::findExecutable(QStringLiteral("lp"));
+    if (lp.isEmpty()) {
+        callback(false, tr("The lp printing tool is not installed."));
+        return;
+    }
+    runProcessAsync(
+        this, lp, {QStringLiteral("-i"), numericJobId(jobId), QStringLiteral("-H"), QStringLiteral("restart")}, {},
+        [locker, callback](int code, QProcess::ExitStatus status, const QString &, const QString &err,
+                           QProcess::ProcessError, bool started) {
+            if (!started || status != QProcess::NormalExit || code != 0) {
+                callback(false, err.trimmed().isEmpty() ? tr("Could not reprint the job.") : err.trimmed());
+                return;
+            }
+            callback(true, {});
+        });
+}
+
+void CupsPrinterService::savePrinterOptions(const QString &printerName, const PrinterOptions &options,
+                                            ActionCallback callback) {
+    auto locker = std::make_shared<QEventLoopLocker>();
+    const QString lpoptions = QStandardPaths::findExecutable(QStringLiteral("lpoptions"));
+    if (lpoptions.isEmpty()) {
+        callback(false, tr("The lpoptions tool is not installed."));
+        return;
+    }
+
+    QStringList args{QStringLiteral("-p"), printerName};
+    args << QStringLiteral("-o")
+         << (options.colorMode == QStringLiteral("mono") ? QStringLiteral("print-color-mode=monochrome")
+                                                         : QStringLiteral("print-color-mode=color"));
+    if (options.duplex == QStringLiteral("long-edge"))
+        args << QStringLiteral("-o") << QStringLiteral("sides=two-sided-long-edge");
+    else if (options.duplex == QStringLiteral("short-edge"))
+        args << QStringLiteral("-o") << QStringLiteral("sides=two-sided-short-edge");
+    else
+        args << QStringLiteral("-o") << QStringLiteral("sides=one-sided");
+
+    args << QStringLiteral("-o") << (QStringLiteral("media=") + normalizePaperKeywordToCupsOption(options.paperSize));
+
+    QString qVal = QStringLiteral("4");
+    if (options.quality == QStringLiteral("draft"))
+        qVal = QStringLiteral("3");
+    else if (options.quality == QStringLiteral("high"))
+        qVal = QStringLiteral("5");
+    args << QStringLiteral("-o") << (QStringLiteral("print-quality=") + qVal);
+
+    runProcessAsync(this, lpoptions, args, {},
+                    [locker, callback](int code, QProcess::ExitStatus status, const QString &, const QString &err,
+                                       QProcess::ProcessError, bool started) {
+                        if (!started || status != QProcess::NormalExit || code != 0) {
+                            callback(false,
+                                     err.trimmed().isEmpty() ? tr("Could not save printer defaults.") : err.trimmed());
+                            return;
+                        }
+                        callback(true, {});
+                    });
+}
+
+void CupsPrinterService::startScan(const EsclScanRequest &request, ScanProgressCallback onProgress,
+                                   ScanFinishedCallback onFinished) {
+    m_scanner->startScan(request, onProgress, onFinished);
+}
+
+void CupsPrinterService::cancelScan() {
+    m_scanner->cancelScan();
+}
+
+// --- DemoPrinterService (rich made-up data for screenshots, activated via SPOOL_DEMO=1) ---
 
 DemoPrinterService::DemoPrinterService(QObject *parent) : PrinterService(parent) {
-    m_printers = {
-        {QStringLiteral("Desk_Laser"), QStringLiteral("ipp://desk-laser.local:631/ipp/print"),
-         QStringLiteral("Generic PCL Laser Printer"), QStringLiteral("idle"), {}, true, true},
+    PrinterInfo desk;
+    desk.name = QStringLiteral("Desk_Color_Laser");
+    desk.uri = QStringLiteral("ipps://desk-laser.local:631/ipp/print");
+    desk.model = QStringLiteral("Acme Color Laser C1660w MFP");
+    desk.state = QStringLiteral("printing");
+    desk.isDefault = true;
+    desk.enabled = true;
+    desk.loadedPaper = QStringLiteral("A4");
+    desk.webUrl = QStringLiteral("http://desk-laser.local/");
+    desk.suppliesUpdated = QDateTime::currentDateTime();
+    desk.supplies = {
+        {QStringLiteral("Black"), QStringLiteral("#D4D4D8"), 86, QStringLiteral("toner"), false},
+        {QStringLiteral("Cyan"), QStringLiteral("#00BCD4"), 42, QStringLiteral("toner"), false},
+        {QStringLiteral("Magenta"), QStringLiteral("#E91E63"), 14, QStringLiteral("toner"), true},
+        {QStringLiteral("Yellow"), QStringLiteral("#FFD600"), 68, QStringLiteral("toner"), false},
+        {QStringLiteral("Imaging Drum"), QStringLiteral("#9CA3AF"), 74, QStringLiteral("drum"), false},
+        {QStringLiteral("Fuser Unit"), QStringLiteral("#9CA3AF"), 91, QStringLiteral("fuser"), false},
     };
+    desk.options = {QStringLiteral("color"), QStringLiteral("long-edge"), QStringLiteral("A4"),
+                    QStringLiteral("normal"), {QStringLiteral("A4"), QStringLiteral("Letter"), QStringLiteral("Legal")},
+                    true, true};
+    desk.scanner.available = true;
+    desk.scanner.hostName = QStringLiteral("desk-laser.local");
+    desk.scanner.displayName = QStringLiteral("Acme Color Laser C1660w MFP");
+    desk.scanner.primaryUri = QStringLiteral("https://desk-laser.local:443/eSCL");
+    desk.scanner.sources = {QStringLiteral("Auto"), QStringLiteral("Glass"), QStringLiteral("Feeder")};
+    desk.scanner.colorModes = {QStringLiteral("Colour"), QStringLiteral("Grey"), QStringLiteral("B&W")};
+    desk.scanner.resolutions = {100, 200, 300, 600};
+    desk.scanner.pageSizes = {QStringLiteral("A4"), QStringLiteral("Letter"), QStringLiteral("Legal"),
+                              QStringLiteral("Max")};
+    desk.scanner.formats = {QStringLiteral("PDF"), QStringLiteral("JPEG")};
+
+    PrinterInfo studio;
+    studio.name = QStringLiteral("Studio_Mono");
+    studio.uri = QStringLiteral("usb://Acme/Mono%20Laser%202400?serial=DEMO0099");
+    studio.model = QStringLiteral("Generic PCL Laser Printer");
+    studio.state = QStringLiteral("error");
+    studio.stateReason = tr("Out of paper");
+    studio.hasAlert = true;
+    studio.isDefault = false;
+    studio.enabled = true;
+    studio.loadedPaper = QStringLiteral("Letter");
+    studio.webUrl = QStringLiteral("http://localhost:631/printers/Studio_Mono");
+    studio.suppliesUpdated = QDateTime::currentDateTime();
+    studio.supplies = {
+        {QStringLiteral("Black"), QStringLiteral("#D4D4D8"), 55, QStringLiteral("toner"), false},
+    };
+    studio.options = {QStringLiteral("mono"), QStringLiteral("none"), QStringLiteral("Letter"),
+                      QStringLiteral("normal"), {QStringLiteral("A4"), QStringLiteral("Letter")}, false, false};
+
+    m_printers = {desk, studio};
+
     m_detected = {
         {QStringLiteral("usb://Acme/Color%20Laser%201660?serial=DEMO0042"),
          QStringLiteral("Acme Color Laser 1660"), QStringLiteral("Acme"), QStringLiteral("Color Laser 1660"),
          QStringLiteral("DEMO0042"), QStringLiteral("usb"), QStringLiteral("Acme_Color_Laser_1660")},
     };
+
     m_jobs = {
-        {QStringLiteral("Desk_Laser-41"), QStringLiteral("Desk_Laser"), QStringLiteral("alex"), 48120,
-         QStringLiteral("10:14")},
+        {QStringLiteral("Desk_Color_Laser-42"), QStringLiteral("Desk_Color_Laser"),
+         QStringLiteral("Quarterly report.pdf"), QStringLiteral("alex"), 1482000, QStringLiteral("10:14"),
+         QStringLiteral("printing"), 3, 8, false, QStringLiteral("pdf")},
+        {QStringLiteral("Desk_Color_Laser-43"), QStringLiteral("Desk_Color_Laser"),
+         QStringLiteral("Boarding pass.pdf"), QStringLiteral("alex"), 94200, QStringLiteral("10:15"),
+         QStringLiteral("waiting"), 0, 1, false, QStringLiteral("pdf")},
     };
+
+    m_completedJobs = {
+        {QStringLiteral("Desk_Color_Laser-40"), QStringLiteral("Desk_Color_Laser"),
+         QStringLiteral("Architecture diagram.png"), QStringLiteral("alex"), 612000, QStringLiteral("09:48"),
+         QStringLiteral("completed"), 1, 1, true, QStringLiteral("image")},
+        {QStringLiteral("Desk_Color_Laser-39"), QStringLiteral("Desk_Color_Laser"),
+         QStringLiteral("Packing list.txt"), QStringLiteral("alex"), 12400, QStringLiteral("09:12"),
+         QStringLiteral("completed"), 2, 2, true, QStringLiteral("text")},
+    };
+
     m_drivers = {
         {QStringLiteral("everywhere"), QStringLiteral("IPP Everywhere")},
         {QStringLiteral("drv:///sample.drv/generpcl.ppd"), QStringLiteral("Generic PCL Laser Printer")},
         {QStringLiteral("drv:///sample.drv/generic.ppd"), QStringLiteral("Generic PostScript Printer")},
-        {QStringLiteral("lsb/usr/cupsfilters/Generic-PDF_Printer-PDF.ppd"), QStringLiteral("Generic PDF Printer")},
-        {QStringLiteral("lsb/usr/cupsfilters/pxlcolor.ppd"), QStringLiteral("HP Color LaserJet Series PCL 6 CUPS")},
     };
 }
 
@@ -810,6 +1765,7 @@ void DemoPrinterService::fetchSnapshot(SnapshotCallback callback) {
     snap.printers = m_printers;
     snap.detectedDevices = m_detected;
     snap.jobs = m_jobs;
+    snap.completedJobs = m_completedJobs;
     callback(snap);
 }
 
@@ -835,6 +1791,8 @@ void DemoPrinterService::addPrinter(const QString &name, const QString &uri, con
     info.state = QStringLiteral("idle");
     info.isDefault = makeDefault || m_printers.isEmpty();
     info.enabled = true;
+    info.loadedPaper = QStringLiteral("A4");
+    info.webUrl = CupsPrinterService::deriveWebUrl(info);
     m_printers.append(info);
     callback(true, {});
 }
@@ -862,17 +1820,94 @@ void DemoPrinterService::setPrinterEnabled(const QString &name, bool enabled, Ac
 }
 
 void DemoPrinterService::printTestPage(const QString &name, ActionCallback callback) {
-    PrintJob job;
-    job.id = QStringLiteral("%1-%2").arg(name).arg(m_nextJob++);
-    job.printer = name;
-    job.owner = QStringLiteral("alex");
-    job.sizeBytes = 14336;
-    job.submitted = QStringLiteral("just now");
-    m_jobs.append(job);
+    m_jobs.append({QStringLiteral("%1-%2").arg(name).arg(m_nextJob++), name, QStringLiteral("Spool Test Page"),
+                   QStringLiteral("alex"), 24576, QStringLiteral("now"), QStringLiteral("waiting"), 0, 1, false,
+                   QStringLiteral("pdf")});
+    callback(true, {});
+}
+
+void DemoPrinterService::printColorTestPage(const QString &name, ActionCallback callback) {
+    m_jobs.append({QStringLiteral("%1-%2").arg(name).arg(m_nextJob++), name, QStringLiteral("Spool CMYK Color Test"),
+                   QStringLiteral("alex"), 36864, QStringLiteral("now"), QStringLiteral("waiting"), 0, 1, false,
+                   QStringLiteral("pdf")});
+    callback(true, {});
+}
+
+void DemoPrinterService::printFile(const PrintFileRequest &request, ActionCallback callback) {
+    const QString title = QFileInfo(request.filePath).fileName();
+    m_jobs.append({QStringLiteral("%1-%2").arg(request.printerName).arg(m_nextJob++), request.printerName,
+                   title.isEmpty() ? request.filePath : title, QStringLiteral("alex"), 65536, QStringLiteral("now"),
+                   QStringLiteral("waiting"), 0, 1, false, CupsPrinterService::inferFileType(title)});
     callback(true, {});
 }
 
 void DemoPrinterService::cancelJob(const QString &jobId, ActionCallback callback) {
     m_jobs.removeIf([&](const PrintJob &j) { return j.id == jobId; });
     callback(true, {});
+}
+
+void DemoPrinterService::cancelAllJobs(const QString &printerName, ActionCallback callback) {
+    m_jobs.removeIf([&](const PrintJob &j) { return j.printer == printerName; });
+    callback(true, {});
+}
+
+void DemoPrinterService::holdJob(const QString &jobId, ActionCallback callback) {
+    for (auto &j : m_jobs) {
+        if (j.id == jobId)
+            j.state = QStringLiteral("held");
+    }
+    callback(true, {});
+}
+
+void DemoPrinterService::releaseJob(const QString &jobId, ActionCallback callback) {
+    for (auto &j : m_jobs) {
+        if (j.id == jobId)
+            j.state = QStringLiteral("waiting");
+    }
+    callback(true, {});
+}
+
+void DemoPrinterService::reprintJob(const QString &jobId, ActionCallback callback) {
+    for (const auto &j : m_completedJobs) {
+        if (j.id == jobId) {
+            PrintJob copy = j;
+            copy.id = QStringLiteral("%1-%2").arg(j.printer).arg(m_nextJob++);
+            copy.state = QStringLiteral("waiting");
+            copy.completed = false;
+            copy.pagesCompleted = 0;
+            m_jobs.append(copy);
+            break;
+        }
+    }
+    callback(true, {});
+}
+
+void DemoPrinterService::savePrinterOptions(const QString &printerName, const PrinterOptions &options,
+                                            ActionCallback callback) {
+    for (auto &p : m_printers) {
+        if (p.name == printerName) {
+            p.options = options;
+            p.loadedPaper = options.paperSize;
+        }
+    }
+    callback(true, {});
+}
+
+void DemoPrinterService::startScan(const EsclScanRequest &request, ScanProgressCallback onProgress,
+                                   ScanFinishedCallback onFinished) {
+    m_scanCancelled = false;
+    onProgress(1, tr("Scanning page %1…").arg(1));
+    QTimer::singleShot(400, this, [this, request, onFinished]() {
+        if (m_scanCancelled) {
+            onFinished({false, true, {}, {}, 0, {}});
+            return;
+        }
+        const QString dir = request.outputDir.isEmpty() ? EsclScanner::defaultScansDirectory() : request.outputDir;
+        const QString ext = request.format == QStringLiteral("JPEG") ? QStringLiteral("jpg") : QStringLiteral("pdf");
+        onFinished({true, false, dir + QStringLiteral("/Scan 2026-12-26 20-30-00.") + ext, dir, 1, {}});
+    });
+}
+
+void DemoPrinterService::cancelScan() {
+    m_scanCancelled = true;
 }

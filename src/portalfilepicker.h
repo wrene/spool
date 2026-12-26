@@ -17,13 +17,17 @@ public:
     ~PortalFilePicker() override;
 
     void openPpdFile(QWindow *parentWindow, const QString &title) override;
+    void openPrintFile(QWindow *parentWindow, const QString &title) override;
 
 private slots:
     void handleResponse(uint response, const QVariantMap &results);
 
 private:
+    enum class Mode { Ppd, PrintFile };
+    void openWithMode(Mode mode, const QString &title);
     void finishRequest();
 
+    Mode m_mode = Mode::Ppd;
     QString m_requestPath;
     QDBusServiceWatcher m_portalWatcher;
     QTimer m_callTimeout;

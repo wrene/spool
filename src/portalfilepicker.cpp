@@ -80,12 +80,13 @@ PortalFilePicker::PortalFilePicker(QObject *parent)
 
     // If the portal disappears or restarts mid-dialog, cancel cleanly so the UI
     // never stays wedged waiting for a response that will never arrive.
-    connect(&m_portalWatcher, &QDBusServiceWatcher::serviceOwnerChanged, this, [this](const QString &, const QString &, const QString &newOwner) {
-        if (!m_requestPath.isEmpty() && newOwner.isEmpty()) {
-            finishRequest();
-            emit failed(tr("The desktop file chooser stopped responding."));
-        }
-    });
+    connect(&m_portalWatcher, &QDBusServiceWatcher::serviceOwnerChanged, this,
+            [this](const QString &, const QString &, const QString &newOwner) {
+                if (!m_requestPath.isEmpty() && newOwner.isEmpty()) {
+                    finishRequest();
+                    emit failed(tr("The desktop file chooser stopped responding."));
+                }
+            });
 
     m_callTimeout.setSingleShot(true);
     m_callTimeout.setInterval(10000);
@@ -102,8 +103,17 @@ PortalFilePicker::~PortalFilePicker() {
 }
 
 void PortalFilePicker::openPpdFile(QWindow *, const QString &title) {
+    openWithMode(Mode::Ppd, title);
+}
+
+void PortalFilePicker::openPrintFile(QWindow *, const QString &title) {
+    openWithMode(Mode::PrintFile, title);
+}
+
+void PortalFilePicker::openWithMode(Mode mode, const QString &title) {
     if (!m_requestPath.isEmpty())
         return;
+    m_mode = mode;
 
     QDBusConnection bus = QDBusConnection::sessionBus();
     if (!bus.isConnected()) {
@@ -125,7 +135,17 @@ void PortalFilePicker::openPpdFile(QWindow *, const QString &title) {
     options.insert(QStringLiteral("multiple"), false);
 
     QList<PortalFilter> filters;
-    filters.append({tr("PPD driver files (*.ppd)"), {{0, QStringLiteral("*.ppd")}, {0, QStringLiteral("*.ppd.gz")}}});
+    if (mode == Mode::Ppd) {
+        filters.append({tr("PPD driver files (*.ppd)"), {{0, QStringLiteral("*.ppd")}, {0, QStringLiteral("*.ppd.gz")}}});
+    } else {
+        filters.append({tr("Printable files"),
+                        {{0, QStringLiteral("*.pdf")},
+                         {0, QStringLiteral("*.png")},
+                         {0, QStringLiteral("*.jpg")},
+                         {0, QStringLiteral("*.jpeg")},
+                         {0, QStringLiteral("*.txt")},
+                         {0, QStringLiteral("*.ps")}}});
+    }
     filters.append({tr("All files"), {{0, QStringLiteral("*")}}});
     options.insert(QStringLiteral("filters"), QVariant::fromValue(filters));
 
@@ -172,7 +192,10 @@ void PortalFilePicker::handleResponse(uint response, const QVariantMap &results)
         emit failed(tr("The chosen file is not a local path."));
         return;
     }
-    emit filePicked(localPath);
+    if (m_mode == Mode::Ppd)
+        emit filePicked(localPath);
+    else
+        emit printFilePicked(localPath);
 }
 
 void PortalFilePicker::finishRequest() {
