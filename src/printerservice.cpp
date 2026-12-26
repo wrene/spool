@@ -23,7 +23,10 @@
 #include <QTimer>
 #include <QUrl>
 #include <algorithm>
+#include <fcntl.h>
 #include <memory>
+#include <sys/ioctl.h>
+#include <unistd.h>
 
 namespace {
 
@@ -454,6 +457,110 @@ bool CupsPrinterService::isUsbPrinterConnected(const PrinterInfo &printer, const
         }
     }
     return false;
+}
+
+QList<TonerSupply> CupsPrinterService::parseDellUsbStatusDeviceId(const QString &deviceId) {
+    if (deviceId.isEmpty())
+        return {};
+    static const QRegularExpression stsRe(QStringLiteral("(?:^|;)STS:([^;]+)"));
+    const auto m = stsRe.match(deviceId);
+    if (!m.hasMatch())
+        return {};
+
+    // Only decode the known Dell / Fuji Xerox HBPL 58-byte status layout.
+    const bool isKnownEngine = deviceId.contains(QStringLiteral("HBPL"), Qt::CaseInsensitive)
+                            || deviceId.contains(QStringLiteral("Dell"), Qt::CaseInsensitive)
+                            || deviceId.contains(QStringLiteral("Xerox"), Qt::CaseInsensitive);
+    if (!isKnownEngine)
+        return {};
+
+    const QByteArray raw = QByteArray::fromBase64(m.captured(1).trimmed().toLatin1());
+    if (raw.size() < 24)
+        return {};
+
+    // Offsets 0x10..0x17 hold four (level%, statusFlag) pairs in engine slot order:
+    // Yellow (0x10), Magenta (0x12), Cyan (0x14), Black (0x16).
+    // Present them in standard CMYK display order: Black, Cyan, Magenta, Yellow.
+    struct SlotSpec {
+        int offset;
+        const char *name;
+        const char *colorHex;
+    };
+    static const SlotSpec kSlots[] = {
+        {0x16, "Black", "#D4D4D8"},
+        {0x14, "Cyan", "#00BCD4"},
+        {0x12, "Magenta", "#E91E63"},
+        {0x10, "Yellow", "#FFD600"},
+    };
+
+    QList<TonerSupply> supplies;
+    supplies.reserve(4);
+    for (const SlotSpec &spec : kSlots) {
+        const int rawLevel = static_cast<quint8>(raw.at(spec.offset));
+        const int flag = static_cast<quint8>(raw.at(spec.offset + 1));
+        if (rawLevel > 100)
+            continue;
+        TonerSupply s;
+        s.name = QString::fromLatin1(spec.name);
+        s.colorHex = QString::fromLatin1(spec.colorHex);
+        s.level = rawLevel;
+        s.type = QStringLiteral("toner");
+        // Flag low nibble >= 0x06 (e.g. 0x26 on Dell C1660w) signals near-end / empty.
+        s.isLow = (rawLevel <= 20) || ((flag & 0x0F) >= 0x06);
+        supplies.append(s);
+    }
+    return supplies;
+}
+
+QList<TonerSupply> CupsPrinterService::readUsbPrinterSupplies(const PrinterInfo &printer, const QString &usbDevDir) {
+    if (!printer.uri.startsWith(QStringLiteral("usb://"), Qt::CaseInsensitive))
+        return {};
+
+    QDir dir(usbDevDir);
+    if (!dir.exists())
+        return {};
+
+    // Linux usblp LPIOC_GET_DEVICE_ID(1024): _IOC(_IOC_READ, 'P', 1, 1024)
+    constexpr unsigned long kBufLen = 1024;
+    constexpr unsigned long kLpiocGetDeviceId = (2UL << 30) | (kBufLen << 16) | (static_cast<unsigned long>('P') << 8) | 1UL;
+
+    const QUrl uriUrl(printer.uri);
+    const QString uriPath = QUrl::fromPercentEncoding(uriUrl.path().toUtf8()).toLower();
+    const QString uriHost = QUrl::fromPercentEncoding(uriUrl.host().toUtf8()).toLower();
+
+    const QStringList entries = dir.entryList({QStringLiteral("lp*")}, QDir::System | QDir::Readable, QDir::Name);
+    for (const QString &entry : entries) {
+        const QByteArray devPath = dir.filePath(entry).toLocal8Bit();
+        const int fd = ::open(devPath.constData(), O_RDONLY | O_NONBLOCK);
+        if (fd < 0)
+            continue;
+        unsigned char buf[kBufLen] = {};
+        const int rc = ::ioctl(fd, kLpiocGetDeviceId, buf);
+        ::close(fd);
+        if (rc < 0)
+            continue;
+
+        const unsigned int totalLen = (static_cast<unsigned int>(buf[0]) << 8) | static_cast<unsigned int>(buf[1]);
+        if (totalLen <= 2)
+            continue;
+        const int strLen = static_cast<int>(std::min<unsigned long>(totalLen - 2, kBufLen - 2));
+        const QString devId = QString::fromLatin1(reinterpret_cast<const char *>(buf + 2), strLen);
+
+        // Verify this /dev/usb/lp* node matches the configured USB printer.
+        const QString devIdLower = devId.toLower();
+        const bool hostMatches = uriHost.isEmpty() || devIdLower.contains(uriHost);
+        QString modelPart = uriPath;
+        while (modelPart.startsWith(QLatin1Char('/')))
+            modelPart.remove(0, 1);
+        const bool modelMatches = modelPart.isEmpty() || devIdLower.contains(modelPart);
+        if (!hostMatches && !modelMatches)
+            continue;
+
+        const QList<TonerSupply> supplies = parseDellUsbStatusDeviceId(devId);
+        if (!supplies.isEmpty())
+            return supplies;
+    }
+    return {};
 }
 
 QString CupsPrinterService::deriveWebUrl(const PrinterInfo &printer) {
@@ -1159,15 +1266,22 @@ void CupsPrinterService::fetchSnapshot(SnapshotCallback callback) {
             return;
         }
 
-        // Fast USB unplug detection and saved SNMP Wi-Fi host injection.
+        // Fast USB unplug detection, live USB IEEE 1284 toner status, and saved SNMP Wi-Fi host injection.
         for (PrinterInfo &p : state->printers) {
             p.snmpHost = m_snmpHosts.value(p.name);
-            if (p.uri.startsWith(QStringLiteral("usb://"), Qt::CaseInsensitive)
-                && !isUsbPrinterConnected(p, state->detectedDevices)) {
-                p.state = QStringLiteral("offline");
-                p.hasAlert = true;
-                if (p.stateReason.isEmpty())
-                    p.stateReason = tr("Unplugged or turned off");
+            if (p.uri.startsWith(QStringLiteral("usb://"), Qt::CaseInsensitive)) {
+                if (!isUsbPrinterConnected(p, state->detectedDevices)) {
+                    p.state = QStringLiteral("offline");
+                    p.hasAlert = true;
+                    if (p.stateReason.isEmpty())
+                        p.stateReason = tr("Unplugged or turned off");
+                } else {
+                    const QList<TonerSupply> usbSupplies = readUsbPrinterSupplies(p, m_usbDevDir);
+                    if (!usbSupplies.isEmpty()) {
+                        p.supplies = usbSupplies;
+                        p.suppliesUpdated = QDateTime::currentDateTime();
+                    }
+                }
             }
             p.webUrl = deriveWebUrl(p);
         }

@@ -203,6 +203,9 @@ public:
     static QByteArray buildColorTestPostScript(const QString &printerName);
     static bool isUsbPrinterConnected(const PrinterInfo &printer, const QList<DetectedDevice> &usbDevices);
     static QString deriveWebUrl(const PrinterInfo &printer);
+    static QList<TonerSupply> parseDellUsbStatusDeviceId(const QString &deviceId);
+    static QList<TonerSupply> readUsbPrinterSupplies(const PrinterInfo &printer,
+                                                     const QString &usbDevDir = QStringLiteral("/dev/usb"));
 
 private slots:
     void onCupsDbusEvent();

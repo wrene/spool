@@ -497,6 +497,26 @@ private slots:
         QVERIFY(ps.contains("Dell_C1660w"));
     }
 
+    void parsesDellUsbStatusBlock() {
+        const QString devId = QStringLiteral(
+            "MFG:Dell;CMD:PJL,RASTER,DOWNLOAD,HBPL;MDL:C1660w Color Printer;CID:DellPtrV010C02R0;"
+            "DES:Dell C1660w Color Printer;CLS:PRINTER;"
+            "STS:AAARBQD/AP8AAAAAAAQAARQmKCNQI1AjAAAAAAADUAAAAAAAAAAAAAAAAAAAAAAA4AAAAAAAAAAQDA==;");
+        const QList<TonerSupply> supplies = CupsPrinterService::parseDellUsbStatusDeviceId(devId);
+        QCOMPARE(supplies.size(), 4);
+        QCOMPARE(supplies[0].name, QString("Black"));
+        QCOMPARE(supplies[0].level, 80);
+        QCOMPARE(supplies[0].isLow, false);
+        QCOMPARE(supplies[1].name, QString("Cyan"));
+        QCOMPARE(supplies[1].level, 80);
+        QCOMPARE(supplies[2].name, QString("Magenta"));
+        QCOMPARE(supplies[2].level, 40);
+        QCOMPARE(supplies[2].isLow, false);
+        QCOMPARE(supplies[3].name, QString("Yellow"));
+        QCOMPARE(supplies[3].level, 20);
+        QCOMPARE(supplies[3].isLow, true);
+    }
+
     void parsesLpoptionsModel() {
         const QString quoted = QStringLiteral(
             "copies=1 printer-info='Dell C1660w' "
