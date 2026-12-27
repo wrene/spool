@@ -46,8 +46,7 @@ sudo install -m 0644 share/70-spool-usb-status.rules /etc/udev/rules.d/70-spool-
 sudo udevadm control --reload-rules && sudo udevadm trigger --subsystem-match=usbmisc
 ```
 
-## Companion repos
+## Companion repo
 
-- **Omarchy bar widget:** `../spool-plugin` (`wrene.spool`)
-- **Dell C1660w driver (`foo2hbpl1` + PPD, GPL-2.0):** `../dell-c1660w-driver`
+- **Omarchy bar widget:** [wrene/spool-plugin](https://github.com/wrene/spool-plugin) (`wrene.spool`)
 
